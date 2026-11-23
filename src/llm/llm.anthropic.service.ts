@@ -68,10 +68,16 @@ export class AnthropicLlmService extends LlmService {
   }  
 
   async analyseScoutingReport(input: ScoutingAnalysisInput): Promise<unknown> {
+    const prompt = 
+      `Analyse the supplied scouting data. 
+        Use scouting as the evidence about the player and apply any relevant rules from policies when making the recommendation.
+        If policies is empty or none apply, give an evidence-only recommendation and say in the returned reasons that no applicable policy was supplied. Do not invent one.
+        Base the recommendation and reasons only on that data.`;
+    
     const response = await this.client.messages.create({
       model: this.model,
       max_tokens: 512,
-      system: 'Analyse the supplied scouting data. Base the recommendation and reasons only on that data.',
+      system: prompt,
       messages: [{ role: 'user', content: JSON.stringify(input) }],
       output_config: {
         format: {
