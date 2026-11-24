@@ -60,7 +60,12 @@ export class AnthropicLlmService extends LlmService {
     const textBlock = response.content.find((block) => block.type === 'text');
 
     if (response.stop_reason !== 'end_turn' || !textBlock?.text.trim()) {
-      throw new Error('Claude did not return a complete senior scouting evaluation.');
+        throw new Error(
+            `Claude did not return a complete senior scouting evaluation. ` +
+            `Stop reason: ${response.stop_reason}. ` +
+            `Output tokens: ${response.usage.output_tokens}. ` +
+            `Text present: ${Boolean(textBlock?.text.trim())}.`
+        );
     }
 
     const decoded: unknown = JSON.parse(textBlock.text);
