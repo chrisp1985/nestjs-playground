@@ -15,9 +15,10 @@ export class DocumentEmbeddingService {
     const embeddedChunks: EmbeddedDocumentChunk[] = [];
 
     for (const chunk of chunks) {
-      const embedding = await this.embeddingService.embed(
-        chunk.text,
-      );
+        const embedding = await this.embeddingService.embed(
+            chunk.text,
+            'document',
+        );
 
       embeddedChunks.push({
         ...chunk,
