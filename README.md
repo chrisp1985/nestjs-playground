@@ -4,6 +4,8 @@ This is a small [NestJS](https://nestjs.com) backend web service for me to exper
 
 It can also generate scouting reports. You ask for a report on a player and the request goes onto an SQS queue. A consumer picks it up, gets the player's scouting data, and has Claude analyse it along with the player's Premier League stats. The finished report is saved to Postgres. See [Scouting reports](#scouting-reports).
 
+The latest work is about grounding those reports in the club's actual scouting policy rather than whatever Claude thinks is sensible. At the moment Claude gets a small hard-coded list of policies. I'm building the pieces to replace that with retrieval from real policy documents: read a PDF, split it into chunks, turn each chunk into an embedding, and pick the chunks closest to what the report is about. See [Policy documents and embeddings](#policy-documents-and-embeddings).
+
 ## Tech stack
 
 - NestJS 12 (TypeScript, ES modules) on the Express platform
@@ -14,6 +16,8 @@ It can also generate scouting reports. You ask for a report on a player and the 
 - `@aws-sdk/client-sqs` for the scouting request queue (queue created with Terraform in `infra/sqs/`)
 - `@anthropic-ai/sdk` for LLM analysis of scouting reports, using structured (JSON schema) output
 - `@nestjs/axios` for calls to the upstream scouting service, with retries and a deadline
+- `pdf-parse` for pulling text out of policy PDFs
+- [Voyage AI](https://www.voyageai.com) for embeddings (called directly over HTTP with axios)
 - `prom-client` for Prometheus metrics at `/metrics`
 - Vitest + Supertest for tests, oxlint for linting, Prettier for formatting
 
@@ -22,6 +26,7 @@ It can also generate scouting reports. You ask for a report on a player and the 
 - Node.js 22 (22.22.3 or later recommended; older 22.x versions work but print engine warnings during install)
 - Docker Desktop (or another Docker engine with Compose v2)
 - For scouting reports: AWS credentials with access to the scouting SQS queue (create it with `terraform apply` in `infra/sqs/`, which also creates a dead-letter queue), and an Anthropic API key if you want real LLM output rather than the fake
+- For real embeddings: a Voyage AI API key. Without one, set `EMBEDDING_PROVIDER=fake`
 
 ## Getting started
 
@@ -239,10 +244,11 @@ POST /scouting/:playerNo/reports
 SqsConsumerService (long-polls the queue)
   -> ScoutingReportService.process(message)
        1. skip if the report is already "completed" (safe to redeliver)
-       2. GET http://localhost:4000/scouting/:playerNo      upstream scouting data
-       3. LLM: analyseScoutingReport(scouting data)          promote / retain / release
-       4. LLM: evaluateSeniorPlayer(Premier League evidence) per-90 peer comparison, or null
-       5. save the row as "completed" with the results
+       2. rankPolicies("promotion evidence", TRAINING_POLICIES) pick the policies to give Claude
+       3. GET http://localhost:4000/scouting/:playerNo      upstream scouting data
+       4. LLM: analyseScoutingReport(scouting + policies)    promote / retain / release
+       5. LLM: evaluateSeniorPlayer(Premier League evidence) per-90 peer comparison, or null
+       6. save the row as "completed" with the results
   -> delete the message from SQS
 
 GET /scouting-reports/:reportId
@@ -341,7 +347,11 @@ The Anthropic version passes a JSON schema in `output_config.format`, so Claude 
 
 #### Scouting analysis
 
-`analyseScoutingReport`, max 512 tokens. The upstream scouting data is sent as JSON, and the system prompt tells the model to base its recommendation only on that data. It returns:
+`analyseScoutingReport`, max 512 tokens. It's sent `{ scouting, policies }` as JSON: the upstream scouting data plus the policies picked in step 2. The system prompt tells the model to treat `scouting` as the evidence about the player and apply any policy rules that are relevant. If there are no policies, or none apply, it has to say so in `reasons` and give an evidence-only recommendation rather than make a policy up.
+
+The policies come from `TRAINING_POLICIES` in `src/scouting/training-policy-catalogue.ts`, which is just two hard-coded entries for now (promotion needs senior match evidence, and scouts must write a report after each assessment). `rankPolicies` scores them by how many words they share with the query, and the query is always `"promotion evidence"`. It's crude, which is why I'm working on the embeddings side.
+
+It returns:
 
 | Field            | Rule                                  |
 | ---------------- | ------------------------------------- |
@@ -376,10 +386,81 @@ The senior evaluation reads two tables that `db/init/` doesn't create, so for no
 
 The source data (11footy, 2026-11-10 release) is in `resources/premier-league/` (`player_season_totals.csv`, `seasons.csv` and so on), with player names in `resources/players.csv`. Without these tables, report processing fails at the senior evaluation step.
 
+Once `senior_scouting_season_totals` is loaded, the player map doesn't need doing by hand any more:
+
+```bash
+npm run import:senior-players
+```
+
+`scripts/import-senior-players.ts` reads the DB settings from `.env`, finds every 2025/26 Premier League player (season 269) that isn't mapped yet, and looks for a player in our `player` table with the same name (ignoring case and spaces either side). If there's exactly one match that isn't already mapped, it inserts the mapping. No match or more than one match gets logged as `Unresolved player: ...` and skipped, so I can sort those out myself. It only ever adds rows for unmapped players, so it's safe to run again. It prints a summary of how many were mapped and how many were left unresolved at the end. Expect a lot unresolved, as most Premier League players aren't in our 50.
+
+## Policy documents and embeddings
+
+This is what I'm working on now. The idea is that a scouting recommendation should follow the club's written policy, and that policy lives in documents, not in a hard-coded array. So instead of `rankPolicies` matching words, I want to find the bits of the policy documents that are actually about the player being assessed, and give Claude those.
+
+The flow I'm building towards:
+
+```
+promotion-policy.pdf
+  -> DocumentIngestionService.ingest()     text per page, plus documentId, version, filename
+  -> DocumentChunkingService.chunk()       overlapping chunks of words, each with a stable ID
+  -> DocumentEmbeddingService.embedChunks() a 1024-number vector for each chunk
+  -> (not built yet) store the vectors
+
+At report time (not built yet):
+  embed a query about the player  ->  cosine similarity against stored chunks
+  ->  top chunks go into analyseScoutingReport in place of TRAINING_POLICIES
+```
+
+Everything down to the embedded chunks is done and tested. `DocumentsModule` isn't imported into `AppModule` yet, so none of it runs as part of the app.
+
+### Why embeddings
+
+An embedding turns a bit of text into a long list of numbers, where text with a similar meaning ends up with similar numbers. Compare two with cosine similarity (`src/embeddings/cosine-similarity.ts`) and you get a score of how close they are in meaning, not just in wording.
+
+That's the problem with `rankPolicies`. "What are the requirements for player promotion?" and "Academy players must demonstrate sufficient technical ability before progressing to the senior squad" share almost no words, but they're about the same thing. Word overlap misses it, embeddings don't. `scripts/test-embeddings.ts` is the check I used for this. It embeds that question, that policy sentence, and something irrelevant about the stadium car park, then prints both similarity scores. The policy sentence should score clearly higher than the car park one:
+
+```bash
+npx tsx --env-file=.env scripts/test-embeddings.ts
+```
+
+It calls Voyage for real, so it needs `VOYAGE_API_KEY`.
+
+### Ingestion
+
+`DocumentIngestionService.ingest(filePath, documentId, version)` reads a PDF with `pdf-parse` and returns the text for each page along with the document ID, version, filename and when it was ingested. If no page has any text (e.g. a scanned PDF), it throws rather than return an empty document. The only real document so far is `documents/policies/promotion-policy.pdf`.
+
+### Chunking
+
+`DocumentChunkingService.chunk(document, { chunkSize, overlap })` splits each page into chunks of words. The default is 150 words with a 25 word overlap, so a sentence that falls on a boundary is still whole in one of the chunks. Chunks never cross a page, so every chunk can point back to a single page.
+
+Each chunk gets an ID of `documentId:version:pageNumber:chunkIndex`, e.g. `POL-001:1.0:1:0`. It's the same every time for the same document and version, so re-ingesting the same file gives the same IDs, and a new version of a policy gets new ones. That matters once the vectors are stored, and it means a recommendation can say which document and page it got a rule from.
+
+`chunkSize` has to be a positive whole number and `overlap` has to be smaller than it, otherwise it throws. Empty pages give no chunks.
+
+### Embedding
+
+All embedding goes through the abstract `EmbeddingService` (`src/embeddings/embedding.service.ts`), the same way the LLM calls go through `LlmService`. `EmbeddingModule` picks the implementation from `EMBEDDING_PROVIDER`:
+
+| `EMBEDDING_PROVIDER` | Implementation           | Notes                                                                                 |
+| -------------------- | ------------------------ | ------------------------------------------------------------------------------------- |
+| `fake` (default)     | `FakeEmbeddingService`   | 4 numbers worked out from the character codes. No network calls. Only good for tests  |
+| `voyage`             | `VoyageEmbeddingService` | Calls Voyage's `/v1/embeddings` with `VOYAGE_EMBEDDING_MODEL` and a 20 second timeout |
+
+Any other value stops it at startup.
+
+The Voyage version asks for 1024 dimensions and turns truncation off, so text that's too long fails instead of being quietly cut short. It checks what comes back is exactly 1024 finite numbers before returning it, and refuses to embed blank text.
+
+`embed(text, inputType)` takes `'document'` or `'query'`. Voyage embeds the two slightly differently so a short question lines up better with the longer passages it should match. Chunks are embedded as `document`, and the search at report time will use `query`.
+
+`DocumentEmbeddingService.embedChunks()` embeds chunks one at a time and returns them with the vector and the model name attached. The model name is kept because vectors from different models can't be compared, so if I change model everything needs re-embedding.
+
 ### Not finished yet
 
-- `rankPolicies` in `src/scouting/training-policy-retrieval.ts` ranks scouting policies by how many words they share with a query, e.g. "promotion requires senior match evidence". It has tests but isn't used in the prompts yet.
-- `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model.
+- Somewhere to store the vectors. Nothing is saved yet, so it all lives in memory for one run.
+- The search: embed a query built from the player's scouting data, score it against the stored chunks and take the best few.
+- Swapping `TRAINING_POLICIES` and `rankPolicies` for those chunks in `ScoutingReportService`, with the chunk IDs kept so the report can show where a rule came from.
+- `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model. Once the policy comes from the documents, these are how I'll check it's actually being followed.
 
 ## Running the service
 
@@ -396,22 +477,25 @@ Stop the service with `Ctrl+C`.
 
 All settings are environment variables, loaded with [`@nestjs/config`](https://docs.nestjs.com/techniques/configuration) and validated at startup (`src/config/env.validation.ts`). If a required variable is missing or invalid, the app refuses to start and names the variable.
 
-| Variable             | Required                      | Default                 | Purpose                                                                           |
-| -------------------- | ----------------------------- | ----------------------- | --------------------------------------------------------------------------------- |
-| `PORT`               | no                            | `8082`                  | HTTP port                                                                         |
-| `DB_HOST`            | yes                           |                         | Postgres host                                                                     |
-| `DB_PORT`            | no                            | `5432`                  | Postgres port                                                                     |
-| `DB_NAME`            | yes                           |                         | Database name                                                                     |
-| `DB_USER`            | yes                           |                         | Database user                                                                     |
-| `DB_PASSWORD`        | yes                           |                         | Database password                                                                 |
-| `CORS_ORIGIN`        | no                            | `http://localhost:5173` | Origin allowed to call the API from a browser                                     |
-| `AWS_REGION`         | yes                           |                         | Region of the scouting SQS queue (`eu-west-2`)                                    |
-| `SCOUTING_QUEUE_URL` | yes                           |                         | URL of the scouting queue (`terraform output scouting_queue_url` in `infra/sqs/`) |
-| `LLM_PROVIDER`       | no                            | `fake`                  | `fake` or `anthropic`                                                             |
-| `ANTHROPIC_API_KEY`  | when `LLM_PROVIDER=anthropic` |                         | Anthropic API key                                                                 |
-| `ANTHROPIC_MODEL`    | when `LLM_PROVIDER=anthropic` |                         | Claude model ID, e.g. `claude-sonnet-5-5`                                         |
+| Variable                 | Required                         | Default                 | Purpose                                                                           |
+| ------------------------ | -------------------------------- | ----------------------- | --------------------------------------------------------------------------------- |
+| `PORT`                   | no                               | `8082`                  | HTTP port                                                                         |
+| `DB_HOST`                | yes                              |                         | Postgres host                                                                     |
+| `DB_PORT`                | no                               | `5432`                  | Postgres port                                                                     |
+| `DB_NAME`                | yes                              |                         | Database name                                                                     |
+| `DB_USER`                | yes                              |                         | Database user                                                                     |
+| `DB_PASSWORD`            | yes                              |                         | Database password                                                                 |
+| `CORS_ORIGIN`            | no                               | `http://localhost:5173` | Origin allowed to call the API from a browser                                     |
+| `AWS_REGION`             | yes                              |                         | Region of the scouting SQS queue (`eu-west-2`)                                    |
+| `SCOUTING_QUEUE_URL`     | yes                              |                         | URL of the scouting queue (`terraform output scouting_queue_url` in `infra/sqs/`) |
+| `LLM_PROVIDER`           | no                               | `fake`                  | `fake` or `anthropic`                                                             |
+| `ANTHROPIC_API_KEY`      | when `LLM_PROVIDER=anthropic`    |                         | Anthropic API key                                                                 |
+| `ANTHROPIC_MODEL`        | when `LLM_PROVIDER=anthropic`    |                         | Claude model ID, e.g. `claude-sonnet-5-5`                                         |
+| `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
+| `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
+| `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |
 
-Only the first seven are in the Joi schema so far. The SQS and LLM ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
+Only the first seven are in the Joi schema so far. The SQS, LLM and embedding ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. `.env.example` sets `LLM_PROVIDER=anthropic` and `EMBEDDING_PROVIDER=voyage`, so change those to `fake` if you don't have the keys. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
 
 **Local development:** copy `.env.example` to `.env`. Its values match `docker-compose.yml`. `.env` is gitignored, and anything set in the real environment overrides it.
 
@@ -634,6 +718,14 @@ The scouting tests mock SQS, HTTP and the Anthropic client, so they don't need A
 - `senior-scouting-*.spec.ts`, `senior-scouting-evaluation.dto.spec.ts`: per-90 maths, evidence lookup, and evaluation parsing
 - `training-policy-retrieval.spec.ts`, `llm/evals/scouting-recommendation.spec.ts`: policy ranking and the early recommendation eval cases
 
+The document and embedding tests don't need a Voyage key either:
+
+- `document-ingestion.service.spec.ts`: page text and metadata from a PDF, and failing on a missing or corrupt file
+- `document-chunking.service.spec.ts`: overlap, chunk IDs and metadata, bad options, empty and short pages, and getting the same chunks every time
+- `document-embedding.service.spec.ts`: each chunk comes back with its vector and the model name
+- `embedding.fake.service.spec.ts`, `embedding.voyage.service.spec.ts`: the fake's output, and for Voyage: the request (including `input_type`), rejecting blank input or the wrong number of dimensions, and passing API errors through
+- `test/integration/document-pipeline.integration.spec.ts`: ingests and chunks the real `promotion-policy.pdf`. It's a `.spec.ts` so it runs with `npm test`
+
 The e2e tests boot the whole application against the seeded Postgres, so run `docker compose up -d` first. They cover filtering, validation errors, the full create → update → delete cycle, and the `/api` and `/api-json` docs. The write tests delete the player they create, so the seed data stays intact.
 
 ## Project structure
@@ -654,8 +746,13 @@ src/
   scouting/           Scouting endpoints, upstream client, report pipeline, senior evidence
   llm/                LlmService abstraction, Anthropic and fake implementations, output parsers, evals
   sqs/                SQS publisher and long-polling consumer for scouting requests
-test/                 End-to-end tests
+  documents/          PDF ingestion, chunking and chunk embedding (not wired into the app yet)
+  embeddings/         EmbeddingService abstraction, Voyage and fake implementations, cosine similarity
+test/                 End-to-end tests, plus test/integration/ for the document pipeline
+documents/policies/   Policy PDFs to be ingested (promotion-policy.pdf)
 scripts/mock-scouting.cjs  Mock upstream scouting service on port 4000
+scripts/import-senior-players.ts  Maps Premier League players to our players by name
+scripts/test-embeddings.ts  Quick real-Voyage check that similar meanings score higher
 resources/            Premier League source data (CSV) for the senior evaluation
 infra/sqs/            Terraform for the scouting queue and its dead-letter queue
 k8s/                  Kubernetes manifests (kustomize)
