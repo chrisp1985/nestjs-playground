@@ -34,7 +34,7 @@ services:
       - "127.0.0.1:8082:8082"
 
   postgres:
-    image: postgres:17
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
       POSTGRES_DB: players
