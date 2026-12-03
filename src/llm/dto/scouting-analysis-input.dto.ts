@@ -1,7 +1,16 @@
-import type { ScoutingResponse } from "../../scouting/dto/scouting-response.dto.js"
-import type { ScoutingPolicy } from "../../scouting/training-policy-retrieval.js"
+import type { ScoutingResponse } from '../../scouting/dto/scouting-response.dto.js';
+
+export type PolicyContext = {
+  id: string;
+  text: string;
+  documentId?: string;
+  version?: string;
+  sourceFilename?: string;
+  pageNumber?: number;
+  similarity?: number;
+};
 
 export type ScoutingAnalysisInput = {
-    scouting: ScoutingResponse;
-    policies: readonly ScoutingPolicy[];
-}
+  scouting: ScoutingResponse;
+  policies: readonly PolicyContext[];
+};

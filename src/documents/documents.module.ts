@@ -5,15 +5,19 @@ import { DocumentChunkingService } from './document-chunking.service.js';
 import { DocumentEmbeddingService } from './document-embedding.service.js';
 import { DocumentPersistenceService } from './document-persistence.service.js';
 import { DocumentRetrievalService } from './document-retrieval.service.js';
+import { DocumentProcessingService } from './document-processing.service.js';
+import { DocumentsController } from './documents.controller.js';
 
 @Module({
   imports: [EmbeddingModule],
+  controllers: [DocumentsController],
   providers: [
     DocumentIngestionService,
     DocumentChunkingService,
     DocumentEmbeddingService,
     DocumentPersistenceService,
     DocumentRetrievalService,
+    DocumentProcessingService,
   ],
   exports: [
     DocumentIngestionService,
@@ -21,6 +25,7 @@ import { DocumentRetrievalService } from './document-retrieval.service.js';
     DocumentEmbeddingService,
     DocumentPersistenceService,
     DocumentRetrievalService,
+    DocumentProcessingService,
   ],
 })
 export class DocumentsModule {}

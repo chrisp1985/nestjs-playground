@@ -4,12 +4,12 @@ This is a small [NestJS](https://nestjs.com) backend web service for me to exper
 
 It can also generate scouting reports. You ask for a report on a player and the request goes onto an SQS queue. A consumer picks it up, gets the player's scouting data, and has Claude analyse it along with the player's Premier League stats. The finished report is saved to Postgres. See [Scouting reports](#scouting-reports).
 
-The latest work is about grounding those reports in the club's actual scouting policy rather than whatever Claude thinks is sensible. At the moment Claude gets a small hard-coded list of policies. I'm building the pieces to replace that with retrieval from real policy documents: read a PDF, split it into chunks, turn each chunk into an embedding, and pick the chunks closest to what the report is about. See [Policy documents and embeddings](#policy-documents-and-embeddings).
+The latest work is about grounding those reports in the club's actual scouting policy rather than whatever Claude thinks is sensible. Policy PDFs are read, split into chunks, turned into embeddings and stored in Postgres with pgvector. When a report is processed, `PolicyContextService` pulls back the policy chunks closest in meaning to a promotion query, and those chunks (with their document, version and page) are what Claude is given as policy. This replaced the old hard-coded list. See [Policy documents and embeddings](#policy-documents-and-embeddings).
 
 ## Tech stack
 
 - NestJS 12 (TypeScript, ES modules) on the Express platform
-- PostgreSQL 17, run locally via Docker Compose
+- PostgreSQL 17 with the [pgvector](https://github.com/pgvector/pgvector) extension (`pgvector/pgvector:pg17` image), run locally via Docker Compose
 - TypeORM for database access
 - class-validator / class-transformer for request validation
 - `@nestjs/swagger` for OpenAPI docs and Swagger UI
@@ -244,7 +244,8 @@ POST /scouting/:playerNo/reports
 SqsConsumerService (long-polls the queue)
   -> ScoutingReportService.process(message)
        1. skip if the report is already "completed" (safe to redeliver)
-       2. rankPolicies("promotion evidence", TRAINING_POLICIES) pick the policies to give Claude
+       2. PolicyContextService.retrievePromotionPolicies()  top 5 policy chunks from pgvector
+          -> mapped to PolicyContext { id, text, documentId, version, sourceFilename, pageNumber, similarity }
        3. GET http://localhost:4000/scouting/:playerNo      upstream scouting data
        4. LLM: analyseScoutingReport(scouting + policies)    promote / retain / release
        5. LLM: evaluateSeniorPlayer(Premier League evidence) per-90 peer comparison, or null
@@ -309,7 +310,7 @@ While the consumer is still working on it, `status` is `queued` and `result` is 
 
 `reportId` must be a UUID (`400` otherwise), and an unknown ID returns `404`. Reports are stored in the `scouting_reports` table (`db/init/03-scouting-reports.sql`), with the whole result in a `jsonb` column.
 
-If processing fails (upstream error, LLM error, or an LLM answer that fails validation), the error is logged with the SQS message ID, the report stays `queued`, and the message isn't deleted. SQS makes it visible again after the 60 second visibility timeout and retries it, and after 3 failed receives moves it to the dead-letter queue.
+If processing fails (policy retrieval error, upstream error, LLM error, or an LLM answer that fails validation), the error is logged with the SQS message ID, the report stays `queued`, and the message isn't deleted. SQS makes it visible again after the 60 second visibility timeout and retries it, and after 3 failed receives moves it to the dead-letter queue.
 
 ### Upstream scouting data: `GET /scouting/:id`
 
@@ -347,9 +348,23 @@ The Anthropic version passes a JSON schema in `output_config.format`, so Claude 
 
 #### Scouting analysis
 
-`analyseScoutingReport`, max 512 tokens. It's sent `{ scouting, policies }` as JSON: the upstream scouting data plus the policies picked in step 2. The system prompt tells the model to treat `scouting` as the evidence about the player and apply any policy rules that are relevant. If there are no policies, or none apply, it has to say so in `reasons` and give an evidence-only recommendation rather than make a policy up.
+`analyseScoutingReport`, max 512 tokens. It's sent `{ scouting, policies }` as JSON (`ScoutingAnalysisInput` in `src/llm/dto/scouting-analysis-input.dto.ts`): the upstream scouting data plus the policy chunks retrieved in step 2. The system prompt tells the model to treat `scouting` as the evidence about the player and apply any policy rules that are relevant. If there are no policies, or none apply, it has to say so in `reasons` and give an evidence-only recommendation rather than make a policy up.
 
-The policies come from `TRAINING_POLICIES` in `src/scouting/training-policy-catalogue.ts`, which is just two hard-coded entries for now (promotion needs senior match evidence, and scouts must write a report after each assessment). `rankPolicies` scores them by how many words they share with the query, and the query is always `"promotion evidence"`. It's crude, which is why I'm working on the embeddings side.
+Each entry in `policies` is a `PolicyContext`:
+
+| Field            | Where it comes from                                                   |
+| ---------------- | --------------------------------------------------------------------- |
+| `id`             | The chunk ID, e.g. `POL-001:1.0:1:0` (document, version, page, chunk) |
+| `text`           | The chunk's text                                                      |
+| `documentId`     | Policy document ID, e.g. `POL-001`                                    |
+| `version`        | Policy document version, e.g. `1.0`                                   |
+| `sourceFilename` | The PDF it was read from, e.g. `promotion-policy.pdf`                 |
+| `pageNumber`     | Page of the PDF the chunk is on                                       |
+| `similarity`     | Cosine similarity to the retrieval query (higher is closer)           |
+
+Everything apart from `id` and `text` is optional in the type, so a hand-written policy still fits. This is how Claude knows which document and page a rule came from. See [Policy context at report time](#policy-context-at-report-time) for how the chunks are picked.
+
+The old `TRAINING_POLICIES` catalogue and word-overlap `rankPolicies` (`src/scouting/training-policy-*.ts`) are no longer used by the report pipeline. They're still in the repo, along with their tests.
 
 It returns:
 
@@ -396,29 +411,33 @@ npm run import:senior-players
 
 ## Policy documents and embeddings
 
-This is what I'm working on now. The idea is that a scouting recommendation should follow the club's written policy, and that policy lives in documents, not in a hard-coded array. So instead of `rankPolicies` matching words, I want to find the bits of the policy documents that are actually about the player being assessed, and give Claude those.
+The idea is that a scouting recommendation should follow the club's written policy, and that policy lives in documents, not in a hard-coded array. So instead of matching words, the report pipeline finds the bits of the policy documents that are about promotion and gives Claude those.
 
-The flow I'm building towards:
+The flow:
 
 ```
-promotion-policy.pdf
-  -> DocumentIngestionService.ingest()     text per page, plus documentId, version, filename
-  -> DocumentChunkingService.chunk()       overlapping chunks of words, each with a stable ID
-  -> DocumentEmbeddingService.embedChunks() a 1024-number vector for each chunk
-  -> (not built yet) store the vectors
+Loading policy documents (offline, scripts/test-document-retrieval.ts for now):
+  promotion-policy.pdf
+    -> DocumentIngestionService.ingest()       text per page, plus documentId, version, filename
+    -> DocumentChunkingService.chunk()         overlapping chunks of words, each with a stable ID
+    -> DocumentEmbeddingService.embedChunks()  a 1024-number vector for each chunk
+    -> DocumentPersistenceService.saveChunks() upsert into document_chunks (pgvector)
 
-At report time (not built yet):
-  embed a query about the player  ->  cosine similarity against stored chunks
-  ->  top chunks go into analyseScoutingReport in place of TRAINING_POLICIES
+At report time (ScoutingReportService.process, step 2):
+  PolicyContextService.retrievePromotionPolicies()
+    -> DocumentRetrievalService.retrieve(promotion query, 5)
+         embed the query as 'query'  ->  nearest chunks by cosine distance in Postgres
+    -> RetrievedDocumentChunk[]  ->  mapped to PolicyContext[]
+    -> passed to analyseScoutingReport as `policies`
 ```
 
-Everything down to the embedded chunks is done and tested. `DocumentsModule` isn't imported into `AppModule` yet, so none of it runs as part of the app.
+`DocumentsModule` is imported by `ScoutingModule`, so retrieval runs as part of the app. Ingestion isn't exposed through the API yet: the chunks have to be loaded with the script first (see [Loading policies](#loading-policies)).
 
 ### Why embeddings
 
 An embedding turns a bit of text into a long list of numbers, where text with a similar meaning ends up with similar numbers. Compare two with cosine similarity (`src/embeddings/cosine-similarity.ts`) and you get a score of how close they are in meaning, not just in wording.
 
-That's the problem with `rankPolicies`. "What are the requirements for player promotion?" and "Academy players must demonstrate sufficient technical ability before progressing to the senior squad" share almost no words, but they're about the same thing. Word overlap misses it, embeddings don't. `scripts/test-embeddings.ts` is the check I used for this. It embeds that question, that policy sentence, and something irrelevant about the stadium car park, then prints both similarity scores. The policy sentence should score clearly higher than the car park one:
+That was the problem with the old `rankPolicies`. "What are the requirements for player promotion?" and "Academy players must demonstrate sufficient technical ability before progressing to the senior squad" share almost no words, but they're about the same thing. Word overlap misses it, embeddings don't. `scripts/test-embeddings.ts` is the check I used for this. It embeds that question, that policy sentence, and something irrelevant about the stadium car park, then prints both similarity scores. The policy sentence should score clearly higher than the car park one:
 
 ```bash
 npx tsx --env-file=.env scripts/test-embeddings.ts
@@ -434,7 +453,7 @@ It calls Voyage for real, so it needs `VOYAGE_API_KEY`.
 
 `DocumentChunkingService.chunk(document, { chunkSize, overlap })` splits each page into chunks of words. The default is 150 words with a 25 word overlap, so a sentence that falls on a boundary is still whole in one of the chunks. Chunks never cross a page, so every chunk can point back to a single page.
 
-Each chunk gets an ID of `documentId:version:pageNumber:chunkIndex`, e.g. `POL-001:1.0:1:0`. It's the same every time for the same document and version, so re-ingesting the same file gives the same IDs, and a new version of a policy gets new ones. That matters once the vectors are stored, and it means a recommendation can say which document and page it got a rule from.
+Each chunk gets an ID of `documentId:version:pageNumber:chunkIndex`, e.g. `POL-001:1.0:1:0`. It's the same every time for the same document and version, so re-ingesting the same file gives the same IDs, and a new version of a policy gets new ones. The ID is the primary key in `document_chunks`, so loading the same document again updates rows rather than duplicating them. It's also passed to Claude as the policy `id`, so a recommendation can say which document and page it got a rule from.
 
 `chunkSize` has to be a positive whole number and `overlap` has to be smaller than it, otherwise it throws. Empty pages give no chunks.
 
@@ -451,16 +470,66 @@ Any other value stops it at startup.
 
 The Voyage version asks for 1024 dimensions and turns truncation off, so text that's too long fails instead of being quietly cut short. It checks what comes back is exactly 1024 finite numbers before returning it, and refuses to embed blank text.
 
-`embed(text, inputType)` takes `'document'` or `'query'`. Voyage embeds the two slightly differently so a short question lines up better with the longer passages it should match. Chunks are embedded as `document`, and the search at report time will use `query`.
+`embed(text, inputType)` takes `'document'` or `'query'`. Voyage embeds the two slightly differently so a short question lines up better with the longer passages it should match. Chunks are embedded as `document`, and the search at report time uses `query`.
 
 `DocumentEmbeddingService.embedChunks()` embeds chunks one at a time and returns them with the vector and the model name attached. The model name is kept because vectors from different models can't be compared, so if I change model everything needs re-embedding.
 
+### Storage (pgvector)
+
+Chunks are stored in the `document_chunks` table, created by `db/init/04-document-chunks.sql`. That script also runs `CREATE EXTENSION vector`, which is why both Compose files now use the `pgvector/pgvector:pg17` image instead of plain `postgres:17`.
+
+| Column                                                                             | Notes                                                   |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `chunk_id`                                                                         | Primary key, `documentId:version:pageNumber:chunkIndex` |
+| `document_id`, `document_version`, `source_filename`, `page_number`, `chunk_index` | Where the chunk came from                               |
+| `text`                                                                             | The chunk's text                                        |
+| `embedding_model`                                                                  | Model that produced the vector, e.g. `voyage-4-lite`    |
+| `embedding`                                                                        | `VECTOR(1024)`                                          |
+| `created_at`                                                                       | Defaults to `NOW()`                                     |
+
+`DocumentPersistenceService.saveChunks()` inserts every chunk in one transaction. On a `chunk_id` clash it updates `text`, `embedding_model` and `embedding`, so re-running it is safe.
+
+### Retrieval
+
+`DocumentRetrievalService.retrieve(query, limit = 5)` embeds the query as `'query'`, then asks Postgres for the nearest chunks using pgvector's cosine distance operator (`<=>`). It only looks at chunks made with the same embedding model as the current `EmbeddingService`, because vectors from different models can't be compared. Each result is a `RetrievedDocumentChunk` with the chunk's metadata and text plus `similarity` (`1 - cosine distance`, so higher is closer), best first.
+
+A blank query or a `limit` outside 1–100 throws before anything is embedded. There's no vector index yet, so it's a full scan of the matching rows, which is fine at this size.
+
+### Policy context at report time
+
+`PolicyContextService` (`src/scouting/policy-context.service.ts`) is the bit of the scouting module that knows what to ask the documents for. It has one method:
+
+```ts
+retrievePromotionPolicies(): Promise<RetrievedDocumentChunk[]>
+```
+
+It calls `DocumentRetrievalService.retrieve()` with a fixed query, `"Academy player promotion requirements, assessment criteria, evidence and approval process"`, and a limit of 5, and returns whatever comes back. Keeping this in its own service means `ScoutingReportService` doesn't know anything about embeddings or SQL, and the query can change (for example, to be built from the player's scouting data) without touching the pipeline.
+
+`ScoutingReportService` calls it after the "already completed" check, so redelivered messages for finished reports don't cost an embedding call. It then maps each chunk to a `PolicyContext` (`chunkId` becomes `id`, `chunkIndex` is dropped, the rest is copied across) and passes the list to `analyseScoutingReport`.
+
+What happens at the edges:
+
+- **No chunks loaded** (or none for the current embedding model): the list is empty, Claude is given no policies, and the prompt makes it give an evidence-only recommendation and say so in `reasons`. The report still completes.
+- **Retrieval fails** (Voyage error, database error): the error goes up through `process()`, so the report stays `queued` and SQS retries it like any other failure.
+- **`EMBEDDING_PROVIDER=fake`**: the fake model is `fake-v1`, so unless chunks were stored with the fake too, nothing matches and Claude gets no policies.
+
+### Loading policies
+
+There's no API endpoint or npm script for ingestion yet. `scripts/test-document-retrieval.ts` does the whole thing end to end against the database in `.env`: ingests `documents/policies/promotion-policy.pdf` as `POL-001` version `1.0`, chunks it (50 words, 10 overlap), embeds the chunks with Voyage, saves them, then runs a sample search and prints the results.
+
+```bash
+npx tsx --env-file=.env scripts/test-document-retrieval.ts
+```
+
+It needs `VOYAGE_API_KEY` and a running database with `04-document-chunks.sql` applied. Note it uses a smaller chunk size than the service's default (150/25). Run it once before requesting reports if you want Claude to see the policy.
+
 ### Not finished yet
 
-- Somewhere to store the vectors. Nothing is saved yet, so it all lives in memory for one run.
-- The search: embed a query built from the player's scouting data, score it against the stored chunks and take the best few.
-- Swapping `TRAINING_POLICIES` and `rankPolicies` for those chunks in `ScoutingReportService`, with the chunk IDs kept so the report can show where a rule came from.
-- `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model. Once the policy comes from the documents, these are how I'll check it's actually being followed.
+- A proper way to load documents: an endpoint or npm script, instead of the test script.
+- A query built from the player's scouting data, instead of the fixed promotion query.
+- Saving which policy chunks were used into the report's `result`, so the stored report can show where a rule came from. At the moment they're only sent to Claude.
+- `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model. Now that the policy comes from the documents, these are how I'll check it's actually being followed.
+- Removing the unused `training-policy-*` files.
 
 ## Running the service
 
@@ -495,7 +564,7 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
 | `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |
 
-Only the first seven are in the Joi schema so far. The SQS, LLM and embedding ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. `.env.example` sets `LLM_PROVIDER=anthropic` and `EMBEDDING_PROVIDER=voyage`, so change those to `fake` if you don't have the keys. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
+Only the first seven are in the Joi schema so far. The SQS, LLM and embedding ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. `.env.example` sets `LLM_PROVIDER=anthropic` and `EMBEDDING_PROVIDER=voyage`, so change those to `fake` if you don't have the keys. The embedding settings are now read at startup, since `ScoutingModule` pulls in `DocumentsModule` and `EmbeddingModule`. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
 
 **Local development:** copy `.env.example` to `.env`. Its values match `docker-compose.yml`. `.env` is gitignored, and anything set in the real environment overrides it.
 
@@ -505,17 +574,18 @@ Database settings are grouped into a typed `database` namespace (`src/config/dat
 
 ## Database
 
-`docker-compose.yml` runs Postgres 17 in a container named `nestjs-playground-postgres`, exposed on host port **5433** (5432 is left free for other local Postgres instances). Data is kept in the `postgres-data` volume between restarts.
+`docker-compose.yml` runs Postgres 17 with pgvector (`pgvector/pgvector:pg17`) in a container named `nestjs-playground-postgres`, exposed on host port **5433** (5432 is left free for other local Postgres instances). Data is kept in the `postgres-data` volume between restarts.
 
 On first start, Postgres runs the scripts in `db/init/` in order:
 
 - `01-schema.sql` creates the `player` table (a Postgres port of `springbootplay`'s `V1__initial_schema.sql`)
 - `02-seed-players.sql` inserts the 50 base players (copied from `springbootplay`'s `V2__seed_world_cup_players.sql`)
 - `03-scouting-reports.sql` creates the `scouting_reports` table (column names are quoted camelCase to match the entity)
+- `04-document-chunks.sql` enables the `vector` extension and creates the `document_chunks` table for policy embeddings
 
 The Premier League evidence tables used by the senior evaluation aren't created here. See [Premier League evidence data](#premier-league-evidence-data).
 
-These scripts only run when the data volume is empty. To re-run them after editing, or to get back to a clean dataset:
+These scripts only run when the data volume is empty. If your volume was created before `04-document-chunks.sql` existed, either reset it as below or run that script by hand with `psql` (after switching to the pgvector image). To re-run them after editing, or to get back to a clean dataset:
 
 ```bash
 docker compose down -v   # deletes the volume and all data
@@ -683,6 +753,7 @@ To roll back manually, run `deploy.sh` with the last good SHA.
 - `deploy.sh` only changes the image. `compose.prod.yaml`, the Caddyfile, `db/init/` and `deploy.sh` itself stay as they were in the commit the instance was first built from. If those change, copy them onto the server or rebuild the instance.
 - Don't change `deploy_commit` in Terraform for normal releases. Lightsail can't update user data in place, so Terraform will destroy and recreate the instance, which wipes the database. The static IP stays the same.
 - The Lightsail Caddyfile lets every method through, so `POST`, `PATCH` and `DELETE` work on the public instance. The old root `Caddyfile` blocked these with a 405.
+- `infra/lightsail/compose.prod.yaml` still uses `postgres:17`, which doesn't have pgvector, so `04-document-chunks.sql` would fail there and policy retrieval wouldn't work. It needs switching to `pgvector/pgvector:pg17` (and the script running against the existing database) before the policy work is deployed.
 - The root `Caddyfile` and `docker-compose.prod.yml` are from my first manual setup, which built the image on the server. The Terraform setup uses the files in `infra/lightsail/` instead.
 
 Handy commands on the instance:
@@ -713,7 +784,8 @@ The scouting tests mock SQS, HTTP and the Anthropic client, so they don't need A
 
 - `scouting.service.spec.ts`: a successful call, retry after a `503`, timeouts, the overall deadline and `404` mapping for the upstream call
 - `sqs-publisher.service.spec.ts`, `sqs-consumer.service.spec.ts`: publishing (including SQS errors and a missing message ID), deleting processed messages and leaving failed ones on the queue
-- `scouting-report.service.spec.ts`: the processing pipeline, skipping completed reports, and refusing to save an unsupported LLM recommendation
+- `scouting-report.service.spec.ts`: the processing pipeline (including mapping retrieved policy chunks to `PolicyContext` for the LLM), skipping completed reports without retrieving policies, and refusing to save an unsupported LLM recommendation
+- `policy-context.service.spec.ts`: the fixed promotion query and limit sent to retrieval, an empty result, and a retrieval failure being passed up
 - `llm.anthropic.service.spec.ts`: parsing a completed Claude response, and rejecting one cut off by the token limit
 - `senior-scouting-*.spec.ts`, `senior-scouting-evaluation.dto.spec.ts`: per-90 maths, evidence lookup, and evaluation parsing
 - `training-policy-retrieval.spec.ts`, `llm/evals/scouting-recommendation.spec.ts`: policy ranking and the early recommendation eval cases
@@ -723,6 +795,7 @@ The document and embedding tests don't need a Voyage key either:
 - `document-ingestion.service.spec.ts`: page text and metadata from a PDF, and failing on a missing or corrupt file
 - `document-chunking.service.spec.ts`: overlap, chunk IDs and metadata, bad options, empty and short pages, and getting the same chunks every time
 - `document-embedding.service.spec.ts`: each chunk comes back with its vector and the model name
+- `document-persistence.service.spec.ts`, `document-retrieval.service.spec.ts`: saving chunks in a transaction, and the retrieval query, model filter and input checks (the database is mocked)
 - `embedding.fake.service.spec.ts`, `embedding.voyage.service.spec.ts`: the fake's output, and for Voyage: the request (including `input_type`), rejecting blank input or the wrong number of dimensions, and passing API errors through
 - `test/integration/document-pipeline.integration.spec.ts`: ingests and chunks the real `promotion-policy.pdf`. It's a `.spec.ts` so it runs with `npm test`
 
@@ -743,16 +816,17 @@ src/
   players/            /players CRUD: entity, DTOs (validation), service, controller
   common/             Global exception filter, request ID middleware
   metrics/            GET /metrics and the HTTP timing interceptor (prom-client)
-  scouting/           Scouting endpoints, upstream client, report pipeline, senior evidence
+  scouting/           Scouting endpoints, upstream client, report pipeline, policy context, senior evidence
   llm/                LlmService abstraction, Anthropic and fake implementations, output parsers, evals
   sqs/                SQS publisher and long-polling consumer for scouting requests
-  documents/          PDF ingestion, chunking and chunk embedding (not wired into the app yet)
+  documents/          PDF ingestion, chunking, embedding, pgvector persistence and retrieval
   embeddings/         EmbeddingService abstraction, Voyage and fake implementations, cosine similarity
 test/                 End-to-end tests, plus test/integration/ for the document pipeline
 documents/policies/   Policy PDFs to be ingested (promotion-policy.pdf)
 scripts/mock-scouting.cjs  Mock upstream scouting service on port 4000
 scripts/import-senior-players.ts  Maps Premier League players to our players by name
 scripts/test-embeddings.ts  Quick real-Voyage check that similar meanings score higher
+scripts/test-document-retrieval.ts  Ingests, embeds and stores the promotion policy, then runs a sample search
 resources/            Premier League source data (CSV) for the senior evaluation
 infra/sqs/            Terraform for the scouting queue and its dead-letter queue
 k8s/                  Kubernetes manifests (kustomize)
@@ -773,5 +847,7 @@ docker-compose.yml    Local Postgres
 - **`/players` returns no players or old data**: the init scripts only run on an empty volume. Reset with `docker compose down -v && docker compose up -d`.
 - **e2e tests fail on `total: 50` or the first player**: players you added, edited or deleted by hand (for example through Swagger's "Try it out") are still in the database. Reset it as above.
 - **App fails to start with `Configuration key "SCOUTING_QUEUE_URL" does not exist`** (or `AWS_REGION`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`): add it to `.env`. For local work without an Anthropic key, set `LLM_PROVIDER=fake`.
-- **Scouting report stays `queued`**: check the app logs for `SQS processing failed`. Common causes: the mock scouting service isn't running on port 4000, the Premier League evidence tables are missing, or the LLM answer failed validation. After 3 attempts the message moves to `nestjs-playground-scouting-dlq`.
+- **Scouting report stays `queued`**: check the app logs for `SQS processing failed`. Common causes: the mock scouting service isn't running on port 4000, the Premier League evidence tables are missing, policy retrieval failed (Voyage error, or no `document_chunks` table), or the LLM answer failed validation.
+- **`type "vector" does not exist` or `relation "document_chunks" does not exist`**: the database is on plain `postgres:17` or the volume predates `04-document-chunks.sql`. Pull the pgvector image and reset the volume (`docker compose down -v && docker compose up -d`).
+- **Reports say no applicable policy was supplied**: no chunks are stored for the current embedding model. Load them with `scripts/test-document-retrieval.ts`, and make sure `EMBEDDING_PROVIDER`/`VOYAGE_EMBEDDING_MODEL` match what they were stored with. After 3 attempts the message moves to `nestjs-playground-scouting-dlq`.
 - **`400` with `property X should not exist`**: the request included a field or query parameter the API doesn't accept. Check the spelling against the tables above or Swagger UI.

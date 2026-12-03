@@ -12,13 +12,16 @@ import { ScoutingReportsController } from "./scouting-reports.controller.js";
 import { LlmModule } from '../llm/llm.module.js';
 import { SeniorScoutingEvidenceService } from "./senior-scouting-evidence.service.js";
 import { SeniorScoutingEvaluationService } from "./senior-scouting-evaluation.service.js";
+import { DocumentsModule } from '../documents/documents.module.js';
+import { PolicyContextService } from './policy-context.service.js';
 
 @Module({
   imports: [
     HttpModule, 
     SqsModule,
     TypeOrmModule.forFeature([ScoutingReport]),
-    LlmModule
+    LlmModule,
+    DocumentsModule
   ],
   controllers: [
     ScoutingController, 
@@ -30,7 +33,8 @@ import { SeniorScoutingEvaluationService } from "./senior-scouting-evaluation.se
     ScoutingReportService,
     SqsConsumerService,
     SeniorScoutingEvidenceService,
-    SeniorScoutingEvaluationService
+    SeniorScoutingEvaluationService,
+    PolicyContextService
   ],
 })
 export class ScoutingModule {}

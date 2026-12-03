@@ -8,8 +8,7 @@ import type { ScoutingRequestMessage } from '../sqs/messages/scouting-request.me
 import { LlmService } from '../llm/llm.service.js';
 import { parseScoutingAnalysis } from '../llm/dto/scouting-analysis.dto.js';
 import { SeniorScoutingEvaluationService } from './senior-scouting-evaluation.service.js';
-import { rankPolicies } from './training-policy-retrieval.js';
-import { TRAINING_POLICIES } from './training-policy-catalogue.js';
+import { PolicyContextService } from './policy-context.service.js';
 
 @Injectable()
 export class ScoutingReportService {
@@ -19,6 +18,7 @@ export class ScoutingReportService {
     private readonly scouting: ScoutingService,
     private readonly llm: LlmService,
     private readonly seniorScouting: SeniorScoutingEvaluationService,
+    private readonly policyContext: PolicyContextService,
   ) {}
 
   async process(
@@ -32,8 +32,19 @@ export class ScoutingReportService {
       return;
     }
 
-    const policies = rankPolicies('promotion evidence', TRAINING_POLICIES);
+    const chunks =
+     await this.policyContext.retrievePromotionPolicies();
 
+    const policies = chunks.map(chunk => ({
+      id: chunk.chunkId,
+      text: chunk.text,
+      documentId: chunk.documentId,
+      version: chunk.version,
+      sourceFilename: chunk.sourceFilename,
+      pageNumber: chunk.pageNumber,
+      similarity: chunk.similarity,
+    }));
+    
     const result = await this.scouting.findOne(
       message.playerNo,
     );

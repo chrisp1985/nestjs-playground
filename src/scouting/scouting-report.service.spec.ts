@@ -7,7 +7,8 @@ import { ScoutingReport } from "./entities/scouting-report.entity.js";
 import { LlmService } from "../llm/llm.service.js";
 import { SeniorScoutingEvaluationService } from "./senior-scouting-evaluation.service.js";
 import { ScoutingAnalysisInput } from "../llm/dto/scouting-analysis-input.dto.js";
-
+import { PolicyContextService } from './policy-context.service.js';
+import type { RetrievedDocumentChunk } from '../documents/types/retrieved-document-chunk.type.js';
 
 describe('Scouting Report', () => {
 
@@ -32,6 +33,21 @@ describe('Scouting Report', () => {
 
     const seniorScouting = { evaluate: vi.fn() };
 
+    const policyContext = {
+    retrievePromotionPolicies: vi.fn(),
+    };
+
+    const policyChunk: RetrievedDocumentChunk = {
+    chunkId: 'POL-001:1.0:1:0',
+    documentId: 'POL-001',
+    version: '1.0',
+    sourceFilename: 'promotion-policy.pdf',
+    pageNumber: 1,
+    chunkIndex: 0,
+    text: 'Promotion requires evidence of senior match performance.',
+    similarity: 0.82,
+    };    
+
     let service: ScoutingReportService;
 
     beforeEach(async () => {
@@ -55,8 +71,15 @@ describe('Scouting Report', () => {
                 provide: SeniorScoutingEvaluationService, 
                 useValue: seniorScouting 
             },
+            {
+                provide: PolicyContextService,
+                useValue: policyContext,
+            },            
         ],
     }).compile();
+    policyContext.retrievePromotionPolicies.mockResolvedValue([
+        policyChunk,
+    ]);
         service = module.get(ScoutingReportService);
     });
 
@@ -96,10 +119,15 @@ describe('Scouting Report', () => {
                 report: 'Strong technical ability',
             },
             policies: [
-                {
-                    id: 'promotion',
-                    text: 'Promotion requires evidence of senior match performance.',
-                },
+            {
+                id: policyChunk.chunkId,
+                text: policyChunk.text,
+                documentId: policyChunk.documentId,
+                version: policyChunk.version,
+                sourceFilename: policyChunk.sourceFilename,
+                pageNumber: policyChunk.pageNumber,
+                similarity: policyChunk.similarity,
+            },
             ],
         };
 
@@ -153,10 +181,15 @@ describe('Scouting Report', () => {
         const expectedInput: ScoutingAnalysisInput = {
             scouting: scoutingResult,
             policies: [
-                {
-                    id: 'promotion',
-                    text: 'Promotion requires evidence of senior match performance.',
-                },
+            {
+                id: policyChunk.chunkId,
+                text: policyChunk.text,
+                documentId: policyChunk.documentId,
+                version: policyChunk.version,
+                sourceFilename: policyChunk.sourceFilename,
+                pageNumber: policyChunk.pageNumber,
+                similarity: policyChunk.similarity,
+            },
             ],
         };
 
@@ -180,7 +213,8 @@ describe('Scouting Report', () => {
         expect(scouting.findOne).not.toHaveBeenCalled();
         expect(llm.analyseScoutingReport).not.toHaveBeenCalled();
         expect(reports.save).not.toHaveBeenCalled();
-        expect(seniorScouting.evaluate).not.toHaveBeenCalled()
+        expect(seniorScouting.evaluate).not.toHaveBeenCalled();
+        expect(policyContext.retrievePromotionPolicies).not.toHaveBeenCalled();
     });
 
     it('rejects an unsupported LLM recommendation without saving the report', async () => {

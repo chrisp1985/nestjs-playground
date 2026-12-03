@@ -13,6 +13,20 @@ export class DocumentIngestionService {
   ): Promise<IngestedDocument> {
     const buffer = await readFile(filePath);
 
+    return this.ingestBuffer(
+      buffer,
+      basename(filePath),
+      documentId,
+      version,
+    );
+  }
+
+  async ingestBuffer(
+    buffer: Buffer,
+    sourceFilename: string,
+    documentId: string,
+    version: string,
+  ): Promise<IngestedDocument> {
     const parser = new PDFParse({
       data: buffer,
     });
@@ -27,13 +41,13 @@ export class DocumentIngestionService {
 
       if (!pages.some((page) => page.text.trim().length > 0)) {
         throw new Error(
-            `No extractable text found in ${basename(filePath)}`,
+          `No extractable text found in ${sourceFilename}`,
         );
       }
 
       return {
         documentId,
-        sourceFilename: basename(filePath),
+        sourceFilename,
         version,
         ingestedAt: new Date().toISOString(),
         pages,
