@@ -15,6 +15,7 @@ import request from 'supertest';
 import { resolve } from 'node:path';
 import { DocumentsController } from '../../src/documents/documents.controller.js';
 import { DocumentProcessingService } from '../../src/documents/document-processing.service.js';
+import { S3StorageService } from '../../src/storage/s3-storage.service.js';
 
 describe('Document upload integration', () => {
   let app: INestApplication;
@@ -22,6 +23,10 @@ describe('Document upload integration', () => {
   const processing = {
     processBuffer: vi.fn(),
   };
+
+  const storageMock = {
+      generateUploadUrl: vi.fn(),
+  };  
 
   const pdfPath = resolve(
     'documents/policies/promotion-policy.pdf',
@@ -49,6 +54,10 @@ describe('Document upload integration', () => {
           provide: DocumentProcessingService,
           useValue: processing,
         },
+        {
+            provide: S3StorageService,
+            useValue: storageMock,
+        },      
       ],
     }).compile();
 
@@ -66,7 +75,7 @@ describe('Document upload integration', () => {
   });
 
   afterEach(async () => {
-    await app.close();
+      await app?.close();
   });
 
   it('accepts a valid PDF upload', async () => {
@@ -164,4 +173,90 @@ describe('Document upload integration', () => {
 
     expect(processing.processBuffer).not.toHaveBeenCalled();
     });  
+
+    it('returns a presigned upload URL for valid document metadata', async () => {
+        const uploadUrl = 'https://example.com/upload';
+
+        storageMock.generateUploadUrl.mockResolvedValue(uploadUrl);
+
+        const response = await request(app.getHttpServer())
+            .post('/documents/upload-url')
+            .send({
+                documentId: 'POL-001',
+                version: '1.0',
+                contentType: 'application/pdf',
+            })
+            .expect(201);
+
+        expect(response.body.objectKey).toMatch(
+            /^POL-001\/1\.0\/.+\.pdf$/,
+        );
+
+        expect(response.body.uploadUrl).toBe(uploadUrl);
+
+        expect(storageMock.generateUploadUrl)
+            .toHaveBeenCalledTimes(1);
+
+        expect(storageMock.generateUploadUrl)
+            .toHaveBeenCalledWith(
+                response.body.objectKey,
+                'application/pdf',
+            );
+    });
+
+    it('rejects a presigned upload URL request with an invalid document ID', async () => {
+        const uploadUrl = 'https://example.com/upload';
+
+        const response = await request(app.getHttpServer())
+          .post('/documents/upload-url')
+          .send({
+              documentId: '%^&-s,$33',
+              version: '1.0',
+              contentType: 'application/pdf',
+          })
+          .expect(400);
+          expect(response.body).toEqual({
+              message: [
+                  'documentId must match /^[A-Za-z0-9_-]+$/ regular expression',
+              ],
+              error: 'Bad Request',
+              statusCode: 400,
+          });          
+          expect(storageMock.generateUploadUrl).not.toHaveBeenCalled();          
+    });
+
+    it('rejects a presigned upload URL request with an invalid document version', async () => {
+        const uploadUrl = 'https://example.com/upload';
+
+        const response = await request(app.getHttpServer())
+          .post('/documents/upload-url')
+          .send({
+                documentId: 'POL-001',
+              version: '$%nm',
+              contentType: 'application/pdf',
+          })
+          .expect(400);
+          expect(storageMock.generateUploadUrl).not.toHaveBeenCalled();         
+    });
+
+    it('rejects a presigned upload URL request with an unsupported content type', async () => {
+        const uploadUrl = 'https://example.com/upload';
+
+        const response = await request(app.getHttpServer())
+          .post('/documents/upload-url')
+          .send({
+              documentId: 'POL-001',
+              version: '1.0',
+              contentType: 'docx',
+          })
+          .expect(400);
+          expect(response.body).toEqual({
+              message: [
+                  'contentType must be equal to application/pdf',
+              ],
+              error: 'Bad Request',
+              statusCode: 400,
+          }); 
+          expect(storageMock.generateUploadUrl).not.toHaveBeenCalled();                  
+    });    
 });

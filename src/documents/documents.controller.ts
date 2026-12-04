@@ -12,6 +12,10 @@ import { ApiBody, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { DocumentProcessingService } from './document-processing.service.js';
 import { UploadDocumentDto } from './dto/upload-document.dto.js';
 import type { DocumentProcessingResult } from './types/document-processing-result.type.js';
+import { randomUUID } from 'node:crypto';
+import { S3StorageService } from '../storage/s3-storage.service.js';
+import { RequestUploadUrlDto } from './dto/request-upload-url.dto.js';
+import type { DocumentUploadUrl } from './types/document-upload-url.type.js';
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 
@@ -19,7 +23,8 @@ const MAX_FILE_SIZE = 5 * 1024 * 1024;
 @Controller('documents')
 export class DocumentsController {
   constructor(
-    private readonly processing: DocumentProcessingService,
+      private readonly processing: DocumentProcessingService,
+      private readonly storage: S3StorageService,
   ) {}
 
   @Post()
@@ -73,4 +78,22 @@ export class DocumentsController {
       body.version,
     );
   }
+  
+  @Post('upload-url')
+  async requestUploadUrl(
+      @Body() body: RequestUploadUrlDto,
+  ): Promise<DocumentUploadUrl> {
+      const objectKey =
+          `${body.documentId}/${body.version}/${randomUUID()}.pdf`;
+
+      const uploadUrl = await this.storage.generateUploadUrl(
+          objectKey,
+          body.contentType,
+      );
+
+      return {
+          objectKey,
+          uploadUrl,
+      };
+  }  
 }

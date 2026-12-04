@@ -7,9 +7,10 @@ import { DocumentPersistenceService } from './document-persistence.service.js';
 import { DocumentRetrievalService } from './document-retrieval.service.js';
 import { DocumentProcessingService } from './document-processing.service.js';
 import { DocumentsController } from './documents.controller.js';
+import { StorageModule } from '../storage/storage.module.js';
 
 @Module({
-  imports: [EmbeddingModule],
+  imports: [EmbeddingModule, StorageModule],
   controllers: [DocumentsController],
   providers: [
     DocumentIngestionService,
