@@ -14,6 +14,7 @@ import { RequestIdMiddleware } from './common/middleware/request-id.middleware.j
 import { MetricsModule } from './metrics/metrics.module.js';
 import { ScoutingModule } from './scouting/scouting.module.js';
 import { ScoutingReport } from './scouting/entities/scouting-report.entity.js';
+import { DocumentUpload } from './documents/document-upload.entity.js';
 
 @Module({
   imports: [
@@ -32,7 +33,7 @@ import { ScoutingReport } from './scouting/entities/scouting-report.entity.js';
         database: db.name,
         username: db.user,
         password: db.password,
-        entities: [Player, ScoutingReport],
+        entities: [Player, ScoutingReport, DocumentUpload],
         parseInt8: true,
         synchronize: false,
       }),

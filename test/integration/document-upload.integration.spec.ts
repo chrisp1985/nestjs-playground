@@ -16,6 +16,7 @@ import { resolve } from 'node:path';
 import { DocumentsController } from '../../src/documents/documents.controller.js';
 import { DocumentProcessingService } from '../../src/documents/document-processing.service.js';
 import { S3StorageService } from '../../src/storage/s3-storage.service.js';
+import { DocumentUploadService } from '../../src/documents/document-upload.service.js';
 
 describe('Document upload integration', () => {
   let app: INestApplication;
@@ -26,6 +27,10 @@ describe('Document upload integration', () => {
 
   const storageMock = {
       generateUploadUrl: vi.fn(),
+  };  
+
+  const uploads = {
+      create: vi.fn(),
   };  
 
   const pdfPath = resolve(
@@ -55,9 +60,13 @@ describe('Document upload integration', () => {
           useValue: processing,
         },
         {
-            provide: S3StorageService,
-            useValue: storageMock,
-        },      
+          provide: S3StorageService,
+          useValue: storageMock,
+        },
+        {
+          provide: DocumentUploadService,
+          useValue: uploads,
+        },        
       ],
     }).compile();
 
@@ -179,6 +188,10 @@ describe('Document upload integration', () => {
 
         storageMock.generateUploadUrl.mockResolvedValue(uploadUrl);
 
+        uploads.create.mockResolvedValue({
+            uploadId: 'test-upload-id',
+        });
+
         const response = await request(app.getHttpServer())
             .post('/documents/upload-url')
             .send({
@@ -191,6 +204,15 @@ describe('Document upload integration', () => {
         expect(response.body.objectKey).toMatch(
             /^POL-001\/1\.0\/.+\.pdf$/,
         );
+
+        expect(response.body.uploadId).toBe('test-upload-id');
+
+        expect(uploads.create).toHaveBeenCalledWith({
+            documentId: 'POL-001',
+            version: '1.0',
+            objectKey: response.body.objectKey,
+            contentType: 'application/pdf',
+        });
 
         expect(response.body.uploadUrl).toBe(uploadUrl);
 
@@ -257,6 +279,63 @@ describe('Document upload integration', () => {
               error: 'Bad Request',
               statusCode: 400,
           }); 
-          expect(storageMock.generateUploadUrl).not.toHaveBeenCalled();                  
+          expect(storageMock.generateUploadUrl).not.toHaveBeenCalled();     
+          expect(uploads.create).not.toHaveBeenCalled();             
+    });    
+
+  it('returns an error when upload persistence fails', async () => {
+      storageMock.generateUploadUrl.mockResolvedValue(
+          'https://example.com/upload',
+      );
+
+      uploads.create.mockRejectedValueOnce(
+          new Error('Persistence Failed.'),
+      );
+
+      const response = await request(app.getHttpServer())
+          .post('/documents/upload-url')
+          .send({
+              documentId: 'POL-001',
+              version: '1.0',
+              contentType: 'application/pdf',
+          })
+          .expect(500);
+
+      expect(response.body).toEqual({
+          message: 'Internal server error',
+          statusCode: 500,
+      });
+
+      expect(storageMock.generateUploadUrl)
+          .toHaveBeenCalledTimes(1);
+
+      expect(uploads.create)
+          .toHaveBeenCalledTimes(1);
+
+      expect(response.body).not.toHaveProperty('uploadUrl');
+      expect(uploads.create).not.toHaveBeenCalled();
+  });
+
+    it('does not persist an upload when URL generation fails', async () => {
+      storageMock.generateUploadUrl.mockRejectedValueOnce(new Error('URL Generation Failure.'));
+
+      const response = await request(app.getHttpServer())
+        .post('/documents/upload-url')
+        .send({
+            documentId: 'POL-001',
+            version: '1.0',
+            contentType: 'application/pdf',
+        })
+        .expect(500);  
+        expect(response.body).toEqual({
+              message: 'Internal server error',
+              statusCode: 500,
+          });    
+        expect(storageMock.generateUploadUrl)
+            .toHaveBeenCalledTimes(1);
+
+        expect(uploads.create)
+            .not.toHaveBeenCalled();
+        expect(uploads.create).not.toHaveBeenCalled();                      
     });    
 });

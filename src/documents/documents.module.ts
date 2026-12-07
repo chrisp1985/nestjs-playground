@@ -8,9 +8,16 @@ import { DocumentRetrievalService } from './document-retrieval.service.js';
 import { DocumentProcessingService } from './document-processing.service.js';
 import { DocumentsController } from './documents.controller.js';
 import { StorageModule } from '../storage/storage.module.js';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { DocumentUpload } from './document-upload.entity.js';
+import { DocumentUploadService } from './document-upload.service.js';
 
 @Module({
-  imports: [EmbeddingModule, StorageModule],
+  imports: [
+    EmbeddingModule, 
+    StorageModule, 
+    TypeOrmModule.forFeature([DocumentUpload]),
+  ],
   controllers: [DocumentsController],
   providers: [
     DocumentIngestionService,
@@ -19,6 +26,7 @@ import { StorageModule } from '../storage/storage.module.js';
     DocumentPersistenceService,
     DocumentRetrievalService,
     DocumentProcessingService,
+    DocumentUploadService
   ],
   exports: [
     DocumentIngestionService,

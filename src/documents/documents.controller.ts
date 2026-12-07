@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { S3StorageService } from '../storage/s3-storage.service.js';
 import { RequestUploadUrlDto } from './dto/request-upload-url.dto.js';
 import type { DocumentUploadUrl } from './types/document-upload-url.type.js';
+import { DocumentUploadService } from './document-upload.service.js';
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 
@@ -25,6 +26,7 @@ export class DocumentsController {
   constructor(
       private readonly processing: DocumentProcessingService,
       private readonly storage: S3StorageService,
+      private readonly uploads: DocumentUploadService,
   ) {}
 
   @Post()
@@ -91,9 +93,17 @@ export class DocumentsController {
           body.contentType,
       );
 
+      const upload = await this.uploads.create({
+          documentId: body.documentId,
+          version: body.version,
+          objectKey,
+          contentType: body.contentType,
+      });
+
       return {
+          uploadId: upload.uploadId,
           objectKey,
           uploadUrl,
       };
-  }  
+  }
 }
