@@ -2,14 +2,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Repository } from 'typeorm';
 import { DocumentUploadService } from './document-upload.service.js';
 import { DocumentUpload } from './document-upload.entity.js';
-import { log } from 'console';
 
 describe('DocumentUploadService', () => {
     const repository = {
         create: vi.fn(),
         save: vi.fn(),
         findOneBy: vi.fn(),
+        update: vi.fn(),
+        createQueryBuilder: vi.fn(),
     };
+
+    const queryBuilder = {
+        update: vi.fn(),
+        set: vi.fn(),
+        where: vi.fn(),
+        andWhere: vi.fn(),
+        execute: vi.fn(),
+    };    
 
     let service: DocumentUploadService;
 
@@ -22,6 +31,13 @@ describe('DocumentUploadService', () => {
 
     beforeEach(() => {
         vi.resetAllMocks();
+
+        repository.createQueryBuilder.mockReturnValue(queryBuilder);
+
+        queryBuilder.update.mockReturnValue(queryBuilder);
+        queryBuilder.set.mockReturnValue(queryBuilder);
+        queryBuilder.where.mockReturnValue(queryBuilder);
+        queryBuilder.andWhere.mockReturnValue(queryBuilder);        
 
         service = new DocumentUploadService(
             repository as unknown as Repository<DocumentUpload>,
@@ -96,4 +112,205 @@ describe('DocumentUploadService', () => {
 
         expect(result).toBeNull();
     });
+
+    it('atomically claims an available upload for processing', async () => {
+        queryBuilder.execute.mockResolvedValue({
+            affected: 1,
+        });
+
+        const token = await service.claimForProcessing(
+            'test-upload-id',
+        );
+
+        expect(token).toEqual(expect.any(String));
+
+        expect(queryBuilder.update)
+            .toHaveBeenCalledWith(DocumentUpload);
+
+        expect(queryBuilder.set).toHaveBeenCalledWith({
+            status: 'processing',
+            processingToken: token,
+            processingExpiresAt: expect.any(Date),
+            errorMessage: null,
+        });
+
+        expect(queryBuilder.where).toHaveBeenCalledWith(
+            '"uploadId" = :uploadId',
+            {
+                uploadId: 'test-upload-id',
+            },
+        );
+
+        expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+            expect.stringContaining('"processingExpiresAt" <= NOW()'),
+            {
+                availableStatuses: [
+                    'pending_upload',
+                    'queued',
+                ],
+                processingStatus: 'processing',
+            },
+        );
+
+        expect(queryBuilder.execute)
+            .toHaveBeenCalledTimes(1);
+    });    
+
+    it('marks an upload completed when the processing token matches', async () => {
+        repository.update.mockResolvedValue({
+            affected: 1,
+        });
+
+        const result = await service.markCompleted(
+            'test-upload-id',
+            'test-token',
+        );
+
+        expect(result).toBe(true);
+
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            {
+                status: 'completed',
+                processingToken: null,
+                processingExpiresAt: null,
+                errorMessage: null,
+            },
+        );
+    });    
+
+    it('returns null when a processing claim is rejected', async () => {
+        queryBuilder.execute.mockResolvedValue({
+            affected: 0,
+        });
+
+        const token = await service.claimForProcessing(
+            'test-upload-id',
+        );
+
+        expect(token).toBeNull();
+    });
+
+    it('returns false when completion ownership is lost', async () => {
+        repository.update.mockResolvedValue({
+            affected: 0,
+        });
+
+        const result = await service.markCompleted(
+            'test-upload-id',
+            'test-token',
+        );
+
+        expect(result).toBe(false);
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            expect.any(Object),
+        );        
+    });
+
+    it('releases an upload for retry', async () => {
+        repository.update.mockResolvedValue({
+            affected: 1,
+        });
+
+        const result = await service.releaseForRetry(
+            'test-upload-id',
+            'test-token',
+            'error'
+        );
+
+        expect(result).toBe(true);
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            {
+                status: 'queued',
+                processingToken: null,
+                processingExpiresAt: null,
+                errorMessage: 'error',
+            },
+        );        
+    });
+
+    it('returns false when retry ownership is lost', async () => {
+        repository.update.mockResolvedValue({
+            affected: 0,
+        });
+
+        const result = await service.releaseForRetry(
+            'test-upload-id',
+            'test-token',
+            'error'
+        );
+
+        expect(result).toBe(false);
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            expect.any(Object),
+        );        
+    });
+
+    it('marks an upload as permanently failed', async () => {
+        repository.update.mockResolvedValue({
+            affected: 1,
+        });
+
+        const result = await service.markFailed(
+            'test-upload-id',
+            'test-token',
+            'error'
+        );
+
+        expect(result).toBe(true);
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            {
+                status: 'failed',
+                processingToken: null,
+                processingExpiresAt: null,
+                errorMessage: 'error',
+            },
+        );        
+    });
+
+    it('returns false when failure ownership is lost', async () => {
+        repository.update.mockResolvedValue({
+            affected: 0,
+        });
+
+        const result = await service.markFailed(
+            'test-upload-id',
+            'test-token',
+            'error'
+        );
+
+        expect(result).toBe(false);
+        expect(repository.update).toHaveBeenCalledWith(
+            {
+                uploadId: 'test-upload-id',
+                processingToken: 'test-token',
+                status: 'processing',
+            },
+            expect.any(Object),
+        );        
+    });    
 });

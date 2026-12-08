@@ -42,4 +42,10 @@ export class DocumentUpload {
 
   @UpdateDateColumn({ type: 'timestamptz' })
   updatedAt!: Date;
+
+  @Column({ type: 'uuid', nullable: true })
+  processingToken!: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  processingExpiresAt!: Date | null;  
 }

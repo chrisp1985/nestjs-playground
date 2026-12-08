@@ -10,6 +10,9 @@ export const envValidationSchema = Joi.object({
   DB_USER: Joi.string().required(),
   DB_PASSWORD: Joi.string().required(),
   CORS_ORIGIN: Joi.string()
-  .uri({ scheme: ['http', 'https'] })
-  .default('http://localhost:5173'),
+    .uri({ scheme: ['http', 'https'] })
+    .default('http://localhost:5173'),
+  DOCUMENT_INGESTION_QUEUE_URL: Joi.string()
+    .uri({ scheme: ['https'] })
+    .required(),  
 });
