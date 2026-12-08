@@ -313,7 +313,16 @@ describe('Document upload integration', () => {
           .toHaveBeenCalledTimes(1);
 
       expect(response.body).not.toHaveProperty('uploadUrl');
-      expect(uploads.create).not.toHaveBeenCalled();
+      expect(uploads.create).toHaveBeenCalledTimes(1);
+
+      expect(uploads.create).toHaveBeenCalledWith({
+        documentId: 'POL-001',
+        version: '1.0',
+        objectKey: expect.stringMatching(
+            /^POL-001\/1\.0\/.+\.pdf$/,
+        ),
+        contentType: 'application/pdf',
+    });
   });
 
     it('does not persist an upload when URL generation fails', async () => {

@@ -56,31 +56,31 @@ async function main() {
       embeddingService,
     );
 
-    const document = await ingestionService.ingest(
-      resolve('documents/policies/promotion-policy.pdf'),
-      'POL-001',
-      '1.0',
-    );
+    // const document = await ingestionService.ingest(
+    //   resolve('documents/policies/promotion-policy.pdf'),
+    //   'POL-001',
+    //   '1.0',
+    // );
 
-    const chunks = chunkingService.chunk(document, {
-      chunkSize: 50,
-      overlap: 10,
-    });
+    // const chunks = chunkingService.chunk(document, {
+    //   chunkSize: 50,
+    //   overlap: 10,
+    // });
 
-    console.log('Chunks generated:', chunks.length);
+    // console.log('Chunks generated:', chunks.length);
 
-    const embeddedChunks =
-      await documentEmbeddingService.embedChunks(chunks);
+    // const embeddedChunks =
+    //   await documentEmbeddingService.embedChunks(chunks);
 
-    console.log('Chunks embedded:', embeddedChunks.length);
+    // console.log('Chunks embedded:', embeddedChunks.length);
 
-    await persistenceService.saveChunks(embeddedChunks);
+    // await persistenceService.saveChunks(embeddedChunks);
 
-    console.log('Chunks persisted successfully');
+    // console.log('Chunks persisted successfully');
 
     const search = 'What are the requirements for player promotion?';
 
-    const results = await retrievalService.retrieve(search, 3);
+    const results = await retrievalService.retrieve(search, 10);
 
     console.log('Search query:', search);
     console.log(JSON.stringify(results, null, 2));

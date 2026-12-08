@@ -11,6 +11,12 @@ import { StorageModule } from '../storage/storage.module.js';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DocumentUpload } from './document-upload.entity.js';
 import { DocumentUploadService } from './document-upload.service.js';
+import {
+    DocumentIngestionWorkerService,
+} from './document-ingestion-worker.service.js';
+import {
+    DocumentIngestionConsumerService,
+} from '../sqs/document-ingestion-consumer.service.js';
 
 @Module({
   imports: [
@@ -20,13 +26,15 @@ import { DocumentUploadService } from './document-upload.service.js';
   ],
   controllers: [DocumentsController],
   providers: [
-    DocumentIngestionService,
-    DocumentChunkingService,
-    DocumentEmbeddingService,
-    DocumentPersistenceService,
-    DocumentRetrievalService,
-    DocumentProcessingService,
-    DocumentUploadService
+      DocumentIngestionService,
+      DocumentChunkingService,
+      DocumentEmbeddingService,
+      DocumentPersistenceService,
+      DocumentRetrievalService,
+      DocumentProcessingService,
+      DocumentUploadService,
+      DocumentIngestionWorkerService,
+      DocumentIngestionConsumerService,
   ],
   exports: [
     DocumentIngestionService,
