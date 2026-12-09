@@ -15,6 +15,8 @@ import { MetricsModule } from './metrics/metrics.module.js';
 import { ScoutingModule } from './scouting/scouting.module.js';
 import { ScoutingReport } from './scouting/entities/scouting-report.entity.js';
 import { DocumentUpload } from './documents/document-upload.entity.js';
+import { AcademyPlayer } from './academy/academy-player.entity.js';
+import { AcademyModule } from './academy/academy.module.js';
 
 @Module({
   imports: [
@@ -33,13 +35,14 @@ import { DocumentUpload } from './documents/document-upload.entity.js';
         database: db.name,
         username: db.user,
         password: db.password,
-        entities: [Player, ScoutingReport, DocumentUpload],
+        entities: [Player, ScoutingReport, DocumentUpload, AcademyPlayer],
         parseInt8: true,
         synchronize: false,
       }),
     }),
     HealthModule,
     PlayersModule,
+    AcademyModule,
     MetricsModule,
     ScoutingModule
   ],
