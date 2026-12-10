@@ -17,6 +17,7 @@ import { ScoutingReport } from './scouting/entities/scouting-report.entity.js';
 import { DocumentUpload } from './documents/document-upload.entity.js';
 import { AcademyPlayer } from './academy/academy-player.entity.js';
 import { AcademyModule } from './academy/academy.module.js';
+import { AgentModule } from './agent/agent.module.js';
 
 @Module({
   imports: [
@@ -44,7 +45,8 @@ import { AcademyModule } from './academy/academy.module.js';
     PlayersModule,
     AcademyModule,
     MetricsModule,
-    ScoutingModule
+    ScoutingModule,
+    AgentModule
   ],
   controllers: [AppController],
   providers: [
