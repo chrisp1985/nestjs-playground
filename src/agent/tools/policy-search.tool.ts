@@ -48,6 +48,7 @@ export class PolicySearchTool implements AgentTool {
         return this.retrievalService.retrieve(
             input.query.trim(),
             5,
+            'active-academy-policies',
         );
     }
 }

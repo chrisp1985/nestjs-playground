@@ -1,0 +1,509 @@
+import {
+    describe,
+    it,
+    expect,
+    vi,
+} from 'vitest';
+
+import { AgentOrchestrationService } from './agent-orchestration.service.js';
+import { AgentToolRegistry } from './agent-tool-registry.service.js';
+
+import type {
+    AgentLlmService,
+    AgentLlmResponse,
+} from './agent-llm.service.js';
+
+import type { AgentTool } from './types/agent-tool.type.js';
+import type { AgentRunOptions } from './types/agent-run.type.js';
+import type { AgentEvent } from './types/agent-event.type.js';
+
+const defaultOptions: AgentRunOptions = {
+    systemPrompt: 'Assess academy players.',
+    userPrompt: 'Assess ACA-001',
+    maxIterations: 8,
+    maxOutputTokensPerCall: 2048,
+    maxToolCalls: 12,
+    timeoutMs: 90_000,
+};
+
+function createResponse(
+    content: AgentLlmResponse['content'],
+    stopReason: AgentLlmResponse['stop_reason'] = 'end_turn',
+): AgentLlmResponse {
+    return {
+        content,
+        stop_reason: stopReason,
+        usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+        } as AgentLlmResponse['usage'],
+    };
+}
+
+function textResponse(text: string): AgentLlmResponse {
+    return createResponse([
+        {
+            type: 'text',
+            text,
+            citations: null,
+        },
+    ]);
+}
+
+function toolResponse(
+    id: string,
+    name: string,
+    input: unknown,
+): AgentLlmResponse {
+    return createResponse(
+        [
+            {
+                type: 'tool_use',
+                id,
+                name,
+                input,
+                caller: { type: 'direct' },
+            },
+        ],
+        'tool_use',
+    );
+}
+
+function setup() {
+    const complete = vi.fn<AgentLlmService['complete']>();
+
+    const llmService: AgentLlmService = {
+        complete,
+    };
+
+    const playerTool = {
+        definition: {
+            name: 'get_academy_player',
+            description: 'Retrieve academy player evidence',
+            input_schema: {
+                type: 'object',
+            },
+        },
+        execute: vi.fn<AgentTool['execute']>(),
+    } satisfies AgentTool;
+
+    const policyTool = {
+        definition: {
+            name: 'search_academy_policies',
+            description: 'Search academy policies',
+            input_schema: {
+                type: 'object',
+            },
+        },
+        execute: vi.fn<AgentTool['execute']>(),
+    } satisfies AgentTool;
+
+    const registry = new AgentToolRegistry([
+        playerTool,
+        policyTool,
+    ]);
+
+    const service = new AgentOrchestrationService(
+        llmService,
+        registry,
+    );
+
+    return {
+        service,
+        complete,
+        playerTool,
+        policyTool,
+    };
+}
+
+describe('AgentOrchestrationService', () => {
+    it('returns a completed response without tools', async () => {
+        const { service, complete } = setup();
+
+        complete.mockResolvedValueOnce(
+            textResponse('Assessment complete'),
+        );
+
+        const result = await service.run(defaultOptions);
+
+        expect(result.response).toBe('Assessment complete');
+
+        expect(result.usage).toMatchObject({
+            llmCalls: 1,
+            toolCalls: 0,
+            inputTokens: 100,
+            outputTokens: 50,
+        });
+
+        expect(complete).toHaveBeenCalledTimes(1);
+    });
+
+    it('executes successive tools and completes the assessment', async () => {
+        const {
+            service,
+            complete,
+            playerTool,
+            policyTool,
+        } = setup();
+
+        complete
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_player',
+                    'get_academy_player',
+                    { playerId: 'ACA-001' },
+                ),
+            )
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_policy',
+                    'search_academy_policies',
+                    { query: 'Minimum promotion rating' },
+                ),
+            )
+            .mockResolvedValueOnce(
+                textResponse('Recommend promotion consideration'),
+            );
+
+        playerTool.execute.mockResolvedValue({
+            playerId: 'ACA-001',
+            rating: 88,
+        });
+
+        policyTool.execute.mockResolvedValue([
+            {
+                documentId: 'POL-001',
+                text: 'Minimum rating is 80.',
+            },
+        ]);
+
+        const result = await service.run(defaultOptions);
+
+        expect(result.response).toBe(
+            'Recommend promotion consideration',
+        );
+
+        expect(playerTool.execute).toHaveBeenCalledWith({
+            playerId: 'ACA-001',
+        });
+
+        expect(policyTool.execute).toHaveBeenCalledWith({
+            query: 'Minimum promotion rating',
+        });
+
+        expect(result.usage).toMatchObject({
+            llmCalls: 3,
+            toolCalls: 2,
+            inputTokens: 300,
+            outputTokens: 150,
+        });
+
+        expect(complete).toHaveBeenCalledTimes(3);
+
+        expect(result.successfulTools).toEqual([
+            {
+                toolCallId: 'toolu_player',
+                toolName: 'get_academy_player',
+                input: {
+                    playerId: 'ACA-001',
+                },
+                result: {
+                    playerId: 'ACA-001',
+                    rating: 88,
+                },
+            },
+            {
+                toolCallId: 'toolu_policy',
+                toolName: 'search_academy_policies',
+                input: {
+                    query: 'Minimum promotion rating',
+                },
+                result: [
+                    {
+                        documentId: 'POL-001',
+                        text: 'Minimum rating is 80.',
+                    },
+                ],
+            },
+        ]);        
+    });
+
+    it('preserves tool requests and results in conversation history', async () => {
+        const {
+            service,
+            complete,
+            playerTool,
+        } = setup();
+
+        const request = toolResponse(
+            'toolu_player',
+            'get_academy_player',
+            { playerId: 'ACA-001' },
+        );
+
+        playerTool.execute.mockResolvedValue({
+            rating: 88,
+        });
+
+        complete
+            .mockResolvedValueOnce(request)
+            .mockImplementationOnce(async (llmRequest) => {
+                expect(llmRequest.messages).toEqual([
+                    {
+                        role: 'user',
+                        content: defaultOptions.userPrompt,
+                    },
+                    {
+                        role: 'assistant',
+                        content: request.content,
+                    },
+                    {
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'tool_result',
+                                tool_use_id: 'toolu_player',
+                                content: '{"rating":88}',
+                            },
+                        ],
+                    },
+                ]);
+
+                return textResponse('Assessment complete');
+            });
+
+        await service.run(defaultOptions);
+
+        expect(complete).toHaveBeenCalledTimes(2);
+    });
+
+    it('prevents execution beyond the tool call limit', async () => {
+        const {
+            service,
+            complete,
+            playerTool,
+        } = setup();
+
+        playerTool.execute.mockResolvedValue({
+            rating: 88,
+        });
+
+        complete
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_1',
+                    'get_academy_player',
+                    { playerId: 'ACA-001' },
+                ),
+            )
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_2',
+                    'get_academy_player',
+                    { playerId: 'ACA-001' },
+                ),
+            );
+
+        await expect(
+            service.run({
+                ...defaultOptions,
+                maxToolCalls: 1,
+            }),
+        ).rejects.toThrow('Maximum tool calls exceeded');
+
+        expect(playerTool.execute)
+            .toHaveBeenCalledTimes(1);
+    });
+    
+    it('terminates when the iteration limit is reached', async () => {
+        const {
+            service,
+            complete,
+            playerTool,
+        } = setup();
+
+        complete.mockResolvedValue(
+            toolResponse(
+                'toolu_player',
+                'get_academy_player',
+                { playerId: 'ACA-001' },
+            ),
+        );
+
+        await expect(
+            service.run({
+                ...defaultOptions,
+                maxIterations: 1,
+            }),
+        ).rejects.toThrow(
+            'Maximum agent iterations exceeded',
+        );
+
+        expect(complete).toHaveBeenCalledTimes(1);
+
+        expect(playerTool.execute)
+            .not.toHaveBeenCalled();
+    });    
+
+    it('rejects responses truncated by the token limit', async () => {
+        const { service, complete } = setup();
+
+        complete.mockResolvedValueOnce(
+            createResponse([], 'max_tokens'),
+        );
+
+        await expect(
+            service.run(defaultOptions),
+        ).rejects.toThrow(
+            'Unexpected stop reason: max_tokens',
+        );
+    });
+
+    it('rejects empty completed responses', async () => {
+        const { service, complete } = setup();
+
+        complete.mockResolvedValueOnce(
+            textResponse('   '),
+        );
+
+        await expect(
+            service.run(defaultOptions),
+        ).rejects.toThrow(
+            'Agent returned an empty response',
+        );
+    });    
+
+    it('returns a sanitised tool error to the LLM', async () => {
+        const {
+            service,
+            complete,
+            policyTool,
+        } = setup();
+
+        policyTool.execute.mockRejectedValue(
+            new Error('Embedding service unavailable'),
+        );
+
+        complete
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_policy',
+                    'search_academy_policies',
+                    { query: 'Promotion requirements' },
+                ),
+            )
+            .mockImplementationOnce(async (request) => {
+                expect(request.messages.at(-1)).toEqual({
+                    role: 'user',
+                    content: [
+                        {
+                            type: 'tool_result',
+                            tool_use_id: 'toolu_policy',
+                            content: 'Tool execution failed',
+                            is_error: true,
+                        },
+                    ],
+                });
+
+                return textResponse(
+                    'Insufficient policy evidence',
+                );
+            });
+
+        const events: AgentEvent[] = [];
+
+        const result = await service.run(
+            defaultOptions,
+            (event) => {
+                events.push(event);
+            },
+        );
+
+        expect(result.response).toBe(
+            'Insufficient policy evidence',
+        );
+
+        expect(result.usage.toolCalls).toBe(1);
+
+        expect(events).toContainEqual(
+            expect.objectContaining({
+                type: 'tool_failed',
+                toolName: 'search_academy_policies',
+                error: 'Tool execution failed',
+            }),
+        );
+
+        expect(result.successfulTools).toEqual([]);
+    });    
+
+    it('terminates execution when the deadline is exceeded', async () => {
+        const { service, complete } = setup();
+
+        complete.mockImplementationOnce(
+            async (_request, signal) => {
+                await new Promise<void>((resolve) => {
+                    setTimeout(resolve, 50);
+                });
+
+                signal?.throwIfAborted();
+
+                return textResponse('Late response');
+            },
+        );
+
+        await expect(
+            service.run({
+                ...defaultOptions,
+                timeoutMs: 10,
+            }),
+        ).rejects.toThrow('Agent execution timed out');
+
+        expect(complete).toHaveBeenCalledTimes(1);
+    });
+    
+    it('emits execution events in the correct order', async () => {
+        const {
+            service,
+            complete,
+            playerTool,
+        } = setup();
+
+        complete
+            .mockResolvedValueOnce(
+                toolResponse(
+                    'toolu_player',
+                    'get_academy_player',
+                    { playerId: 'ACA-001' },
+                ),
+            )
+            .mockResolvedValueOnce(
+                textResponse('Assessment complete'),
+            );
+
+        playerTool.execute.mockResolvedValue({
+            rating: 88,
+        });
+
+        const events: AgentEvent[] = [];
+
+        await service.run(
+            defaultOptions,
+            (event) => {
+                events.push(event);
+            },
+        );
+
+        expect(events.map((event) => event.type))
+            .toEqual([
+                'agent_started',
+                'llm_call_started',
+                'llm_call_completed',
+                'tool_requested',
+                'tool_started',
+                'tool_completed',
+                'llm_call_started',
+                'llm_call_completed',
+                'agent_completed',
+            ]);
+    });
+});    

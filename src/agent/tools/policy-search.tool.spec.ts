@@ -15,7 +15,7 @@ describe('PolicySearchTool', () => {
     };
 
     const tool = new PolicySearchTool(
-        retrievalService as DocumentRetrievalService,
+        retrievalService as unknown as DocumentRetrievalService,
     );
 
     beforeEach(() => {
@@ -48,6 +48,7 @@ describe('PolicySearchTool', () => {
             .toHaveBeenCalledWith(
                 'Minimum rating for promotion',
                 5,
+                'active-academy-policies',
             );
     });
 
@@ -72,6 +73,7 @@ describe('PolicySearchTool', () => {
             .toHaveBeenCalledWith(
                 'Promotion requirements',
                 5,
+                'active-academy-policies',
             );
     });
 
