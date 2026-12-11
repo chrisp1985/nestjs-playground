@@ -15,4 +15,7 @@ export const envValidationSchema = Joi.object({
   DOCUMENT_INGESTION_QUEUE_URL: Joi.string()
     .uri({ scheme: ['https'] })
     .required(),  
+  AGENT_EXECUTION_QUEUE_URL: Joi.string()
+    .uri({ scheme: ['https'] })
+    .required(),    
 });

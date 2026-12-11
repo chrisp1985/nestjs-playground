@@ -114,3 +114,30 @@ resource "aws_s3_bucket_notification" "documents_raw" {
     aws_sqs_queue_policy.document_ingestion
   ]
 }
+
+resource "aws_sqs_queue" "agent_execution_dlq" {
+  name                      = "nestjs-playground-agent-execution-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_sqs_queue" "agent_execution" {
+  name                       = "nestjs-playground-agent-execution"
+  visibility_timeout_seconds = 300
+  message_retention_seconds  = 345600
+  receive_wait_time_seconds  = 20
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.agent_execution_dlq.arn
+    maxReceiveCount     = 3
+  })
+}
+
+output "agent_execution_queue_url" {
+  value = aws_sqs_queue.agent_execution.url
+}
+
+output "agent_execution_dlq_url" {
+  value = aws_sqs_queue.agent_execution_dlq.url
+}

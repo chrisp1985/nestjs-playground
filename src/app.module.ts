@@ -19,6 +19,12 @@ import { AcademyPlayer } from './academy/academy-player.entity.js';
 import { AcademyModule } from './academy/academy.module.js';
 import { AgentModule } from './agent/agent.module.js';
 import { AcademyAssessmentModule } from './academy/academy-assessment.module.js';
+import { AgentRun } from './agent/runs/agent-run.entity.js';
+import { AgentRunEvent } from './agent/runs/agent-run-event.entity.js';
+import { AgentRunModule } from './agent/runs/agent-run.module.js';
+import {
+    AgentExecutionModule,
+} from './agent/runs/agent-execution.module.js';
 
 @Module({
   imports: [
@@ -37,7 +43,14 @@ import { AcademyAssessmentModule } from './academy/academy-assessment.module.js'
         database: db.name,
         username: db.user,
         password: db.password,
-        entities: [Player, ScoutingReport, DocumentUpload, AcademyPlayer],
+        entities: [
+          Player, 
+          ScoutingReport, 
+          DocumentUpload, 
+          AcademyPlayer,     
+          AgentRun,
+          AgentRunEvent,
+        ],
         parseInt8: true,
         synchronize: false,
       }),
@@ -48,7 +61,10 @@ import { AcademyAssessmentModule } from './academy/academy-assessment.module.js'
     MetricsModule,
     ScoutingModule,
     AgentModule,
-    AcademyAssessmentModule
+    AcademyAssessmentModule,
+    AgentModule,
+    AgentRunModule,
+    AgentExecutionModule,
   ],
   controllers: [AppController],
   providers: [
