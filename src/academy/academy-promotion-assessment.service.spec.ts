@@ -236,22 +236,100 @@ describe('AcademyPromotionAssessmentService', () => {
         );
     });
 
-    it('rejects positive recommendations without the required evidence tools', async () => {
+    it('accepts a positive recommendation with complete evidence', async () => {
         const { service, run } = setup();
 
-        run.mockResolvedValue({
-            ...createResult(),
-            response: JSON.stringify({
-                ...assessment,
-                recommendation: 'recommend',
-                missingEvidence: [],
-            }),
+        run.mockResolvedValue(createPositiveResult());
+
+        const result = await service.assess('ACA-001');
+
+        expect(result.assessment.recommendation)
+            .toBe('recommend');
+    });
+
+    it('rejects positive recommendations with declared missing evidence', async () => {
+        const { service, run } = setup();
+
+        const result = createPositiveResult();
+
+        result.response = JSON.stringify({
+            ...assessment,
+            recommendation: 'recommend',
+            missingEvidence: ['Mentoring records'],
         });
 
-        await expect(
-            service.assess('ACA-001'),
-        ).rejects.toThrow(
-            'Promotion cannot be recommended with the current evidence tools',
-        );
-    });
+        run.mockResolvedValue(result);
+
+        await expect(service.assess('ACA-001'))
+            .rejects.toThrow(
+                'Promotion cannot be recommended with missing evidence',
+            );
+    });   
+    
+    it.each([
+        { mentoringSessions: null },
+        { mentoringSessions: undefined },
+        { mentoringSessions: -1 },
+        { mentoringSessions: '8' },
+        { physicalReadiness: false },
+        { technicalReadiness: false },
+        { tacticalReadiness: null },
+        { consistentPerformance: false },
+        { professionalConductAssessment: '' },
+        { feedbackAssessment: null },
+    ])('rejects unsupported positive recommendations: %j',
+        async (invalidEvidence) => {
+            const { service, run } = setup();
+
+            const result = createPositiveResult();
+
+            result.successfulTools[0].result = {
+                ...(result.successfulTools[0].result as
+                    Record<string, unknown>),
+                ...invalidEvidence,
+            };
+
+            run.mockResolvedValue(result);
+
+            await expect(service.assess('ACA-001'))
+                .rejects.toThrow(
+                    'Promotion recommendation is not supported by player evidence',
+                );
+        },
+    );    
 });
+
+function createPositiveResult(): AgentRunResult {
+    const result = createResult();
+
+    result.successfulTools[0].result = {
+        playerId: 'ACA-001',
+        rating: 88,
+        matchesAssessed: 22,
+        trainingAttendance: 98,
+        disciplinaryIncidents: 0,
+        mentoringSessions: 8,
+        technicalReadiness: true,
+        tacticalReadiness: true,
+        physicalReadiness: true,
+        consistentPerformance: true,
+        professionalConductAssessment:
+            'Excellent professional conduct.',
+        feedbackAssessment:
+            'Responds constructively to feedback.',
+    };
+
+    result.response = JSON.stringify({
+        ...assessment,
+        recommendation: 'recommend',
+        summary: 'Oliver meets the promotion criteria.',
+        reasons: [
+            'Rating exceeds the minimum requirement.',
+            'Eight mentoring sessions completed.',
+            'All readiness assessments are positive.',
+        ],
+        missingEvidence: [],
+    });
+
+    return result;
+}

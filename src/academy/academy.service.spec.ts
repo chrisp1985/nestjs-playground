@@ -15,6 +15,13 @@ describe('AcademyService', () => {
     trainingAttendance: 98,
     disciplinaryIncidents: 0,
     coachAssessment: 'Consistently strong performances.',
+    mentoringSessions: 8,
+    technicalReadiness: true,
+    tacticalReadiness: true,
+    physicalReadiness: true,
+    consistentPerformance: true,
+    professionalConductAssessment: 'Decent professionalism.',
+    feedbackAssessment: 'Responds constructively to feedback.',    
   };
 
   const player2: AcademyPlayer = {
@@ -27,6 +34,13 @@ describe('AcademyService', () => {
     trainingAttendance: 67,
     disciplinaryIncidents: 4,
     coachAssessment: 'Sub-par performances.',
+    mentoringSessions: 6,
+    technicalReadiness: true,
+    tacticalReadiness: true,
+    physicalReadiness: true,
+    consistentPerformance: true,
+    professionalConductAssessment: 'Excellent professionalism.',
+    feedbackAssessment: 'Responds somewhat well to feedback.',    
   };
 
   const repository = {

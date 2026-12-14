@@ -143,14 +143,26 @@ export class AcademyPromotionAssessmentService {
             );
         }
 
-        // Temporary guardrail:
-        // Our current tools cannot establish completion
-        // of the mandatory six mentoring sessions.
         if (assessment.recommendation === 'recommend') {
-            throw new Error(
-                'Promotion cannot be recommended with the current evidence tools',
+            if (assessment.missingEvidence.length > 0) {
+                throw new Error(
+                    'Promotion cannot be recommended with missing evidence',
+                );
+            }
+
+            const hasValidEvidence = playerEvidence.every(
+                evidence =>
+                    this.hasPositivePromotionEvidence(
+                        evidence.result,
+                    ),
             );
-        }
+
+            if (!hasValidEvidence) {
+                throw new Error(
+                    'Promotion recommendation is not supported by player evidence',
+                );
+            }
+        }        
 
         return {
             playerId: subjectId,
@@ -158,4 +170,45 @@ export class AcademyPromotionAssessmentService {
             usage: result.usage,
         };
     }
+
+    private hasPositivePromotionEvidence(
+        evidence: unknown,
+    ): boolean {
+        if (
+            typeof evidence !== 'object' ||
+            evidence === null
+        ) {
+            return false;
+        }
+
+        const player = evidence as Record<string, unknown>;
+
+        const isIntegerInRange = (
+            value: unknown,
+            minimum: number,
+            maximum = Number.MAX_SAFE_INTEGER,
+        ): boolean =>
+            typeof value === 'number' &&
+            Number.isInteger(value) &&
+            value >= minimum &&
+            value <= maximum;
+
+        const hasText = (value: unknown): boolean =>
+            typeof value === 'string' &&
+            value.trim().length > 0;
+
+        return (
+            isIntegerInRange(player.rating, 0, 100) &&
+            isIntegerInRange(player.matchesAssessed, 1) &&
+            isIntegerInRange(player.trainingAttendance, 0, 100) &&
+            isIntegerInRange(player.disciplinaryIncidents, 0) &&
+            isIntegerInRange(player.mentoringSessions, 0) &&
+            player.technicalReadiness === true &&
+            player.tacticalReadiness === true &&
+            player.physicalReadiness === true &&
+            player.consistentPerformance === true &&
+            hasText(player.professionalConductAssessment) &&
+            hasText(player.feedbackAssessment)
+        );
+    }    
 }

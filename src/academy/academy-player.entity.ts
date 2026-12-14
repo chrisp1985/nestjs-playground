@@ -29,4 +29,25 @@ export class AcademyPlayer {
 
   @Column({ type: 'text', nullable: true })
   coachAssessment: string | null;
+
+  @Column({ type: 'integer', nullable: true })
+  mentoringSessions: number | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  technicalReadiness: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  tacticalReadiness: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  physicalReadiness: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  consistentPerformance: boolean | null;
+
+  @Column({ type: 'text', nullable: true })
+  professionalConductAssessment: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  feedbackAssessment: string | null;  
 }

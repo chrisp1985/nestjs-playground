@@ -77,6 +77,57 @@ export class AcademyPlayerDto {
   })
   coachAssessment: string | null;
 
+@ApiProperty({
+    description: 'Number of completed senior mentoring sessions',
+    type: 'integer',
+    nullable: true,
+    minimum: 0,
+    example: 8,
+})
+mentoringSessions: number | null;
+
+@ApiProperty({
+    description: 'Assessment of technical readiness',
+    type: Boolean,
+    nullable: true,
+})
+technicalReadiness: boolean | null;
+
+@ApiProperty({
+    description: 'Assessment of tactical readiness',
+    type: Boolean,
+    nullable: true,
+})
+tacticalReadiness: boolean | null;
+
+@ApiProperty({
+    description: 'Assessment of physical readiness',
+    type: Boolean,
+    nullable: true,
+})
+physicalReadiness: boolean | null;
+
+@ApiProperty({
+    description: 'Evidence of consistent match performance',
+    type: Boolean,
+    nullable: true,
+})
+consistentPerformance: boolean | null;
+
+@ApiProperty({
+    description: 'Coaching assessment of professional conduct',
+    type: String,
+    nullable: true,
+})
+professionalConductAssessment: string | null;
+
+@ApiProperty({
+    description: 'Assessment of response to coaching feedback',
+    type: String,
+    nullable: true,
+})
+feedbackAssessment: string | null;  
+
   static fromEntity(player: AcademyPlayer): AcademyPlayerDto {
     return {
       playerId: player.playerId,
@@ -88,6 +139,13 @@ export class AcademyPlayerDto {
       trainingAttendance: player.trainingAttendance,
       disciplinaryIncidents: player.disciplinaryIncidents,
       coachAssessment: player.coachAssessment,
+      mentoringSessions: player.mentoringSessions,
+      technicalReadiness: player.technicalReadiness,
+      tacticalReadiness: player.tacticalReadiness,
+      physicalReadiness: player.physicalReadiness,
+      consistentPerformance: player.consistentPerformance,
+      professionalConductAssessment: player.professionalConductAssessment,
+      feedbackAssessment: player.feedbackAssessment,
     };
   }
 }

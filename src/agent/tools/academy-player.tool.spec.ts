@@ -15,7 +15,7 @@ describe('AcademyPlayerTool', () => {
     };
 
     const tool = new AcademyPlayerTool(
-        academyService as AcademyService,
+        academyService as unknown as AcademyService,
     );
 
     beforeEach(() => {
@@ -35,6 +35,13 @@ describe('AcademyPlayerTool', () => {
                 trainingAttendance: 98,
                 disciplinaryIncidents: 0,
                 coachAssessment: 'Consistently strong performances.',
+                mentoringSessions: 8,
+                technicalReadiness: true,
+                tacticalReadiness: true,
+                physicalReadiness: true,
+                consistentPerformance: true,
+                professionalConductAssessment: 'Excellent professionalism.',
+                feedbackAssessment: 'Responds constructively to feedback.',                
             },
         );
 
@@ -54,6 +61,13 @@ describe('AcademyPlayerTool', () => {
             trainingAttendance: 98,
             disciplinaryIncidents: 0,
             coachAssessment: 'Consistently strong performances.',
+            mentoringSessions: 8,
+            technicalReadiness: true,
+            tacticalReadiness: true,
+            physicalReadiness: true,
+            consistentPerformance: true,
+            professionalConductAssessment: 'Excellent professionalism.',
+            feedbackAssessment: 'Responds constructively to feedback.',            
         });
         expect(academyService.findOne)
             .toHaveBeenCalledWith('ACA-001');

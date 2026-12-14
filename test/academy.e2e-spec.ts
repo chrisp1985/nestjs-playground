@@ -51,6 +51,13 @@ describe('Academy (e2e)', () => {
       rating: 88,
       trainingAttendance: 98,
       disciplinaryIncidents: 0,
+      mentoringSessions: 8,
+      technicalReadiness: true,
+      tacticalReadiness: true,
+      physicalReadiness: true,
+      consistentPerformance: true,
+      professionalConductAssessment: expect.any(String),
+      feedbackAssessment: expect.any(String),      
     });
   });
 
@@ -64,6 +71,13 @@ describe('Academy (e2e)', () => {
       trainingAttendance: null,
       disciplinaryIncidents: null,
       coachAssessment: null,
+      mentoringSessions: null,
+      technicalReadiness: null,
+      tacticalReadiness: null,
+      physicalReadiness: null,
+      consistentPerformance: null,
+      professionalConductAssessment: null,
+      feedbackAssessment: null,      
     });
   });
 
@@ -83,4 +97,17 @@ describe('Academy (e2e)', () => {
     expect(response.headers['x-request-id'])
       .toBe(response.body.requestId);
   });
+
+  it('preserves negative readiness evidence in the HTTP response', async () => {
+      const response = await request(app.getHttpServer())
+          .get('/academy/players/ACA-005')
+          .expect(200);
+
+      expect(response.body).toMatchObject({
+          playerId: 'ACA-005',
+          mentoringSessions: 9,
+          technicalReadiness: true,
+          physicalReadiness: false,
+      });
+  });  
 });

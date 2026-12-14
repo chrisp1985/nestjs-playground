@@ -26,6 +26,18 @@ Assessment rules:
 - Identify mandatory approval requirements.
 - Never imply that promotion has already been approved.
 - If a tool fails, acknowledge any resulting evidence gaps.
+- Null evidence values indicate missing information.
+- False readiness assessments indicate evidence that
+  the corresponding readiness requirement has not been met.
+- Zero mentoring sessions is recorded evidence, not
+  missing information.
+- Do not invent attendance or disciplinary thresholds
+  that are not defined by the retrieved policies.
+- If evidence establishes that a mandatory requirement
+  has not been met, use do_not_recommend, even if
+  other evidence is missing.
+- Only recommend promotion when sufficient evidence
+  supports all applicable mandatory requirements.
 
 Recommendation values:
 - recommend: Evidence supports all mandatory

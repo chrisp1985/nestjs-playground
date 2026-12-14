@@ -13,6 +13,13 @@ describe('AcademyPlayerDto', () => {
         trainingAttendance: 98,
         disciplinaryIncidents: 0,
         coachAssessment: 'Consistently strong performances.',
+        mentoringSessions: 8,
+        technicalReadiness: true,
+        tacticalReadiness: true,
+        physicalReadiness: true,
+        consistentPerformance: true,
+        professionalConductAssessment: 'Excellent professionalism.',
+        feedbackAssessment: 'Responds constructively to feedback.',
     };
 
     it('maps all academy player properties', () => {
@@ -27,6 +34,13 @@ describe('AcademyPlayerDto', () => {
             trainingAttendance: null,
             disciplinaryIncidents: null,
             coachAssessment: null,
+            mentoringSessions: null,
+            technicalReadiness: null,
+            tacticalReadiness: null,
+            physicalReadiness: null,
+            consistentPerformance: null,
+            professionalConductAssessment: null,
+            feedbackAssessment: null,
         };
 
         const result = AcademyPlayerDto.fromEntity(nullFields);
@@ -42,5 +56,19 @@ describe('AcademyPlayerDto', () => {
         const result = AcademyPlayerDto.fromEntity(playerWithInternalNotes);
         expect(result).toEqual(player);
     });
+    
+    it('preserves negative readiness and zero mentoring sessions', () => {
+        const evidence = {
+            ...player,
+            mentoringSessions: 0,
+            physicalReadiness: false,
+            technicalReadiness: false,
+        };
 
+        const result = AcademyPlayerDto.fromEntity(evidence);
+
+        expect(result.mentoringSessions).toBe(0);
+        expect(result.physicalReadiness).toBe(false);
+        expect(result.technicalReadiness).toBe(false);
+    });
 });

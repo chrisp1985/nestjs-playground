@@ -13,7 +13,14 @@ export class AcademyPlayerTool implements AgentTool {
     readonly definition: Anthropic.Tool = {
         name: 'get_academy_player',
         description:
-            'Retrieves academy player details and performance evidence for assessing promotion suitability.',
+            'Retrieves academy player performance, mentoring, ' +
+            'technical, tactical and physical readiness, ' +
+            'professional conduct and coaching feedback evidence. ' +
+            'Null values indicate unavailable evidence. ' +
+            'False readiness values indicate an assessment ' +
+            'that the player has not met that readiness criterion. ' +
+            'The mentoringSessions field counts only completed ' +
+            'mentoring sessions with an established senior player.',
         input_schema: {
             type: 'object',
             properties: {
