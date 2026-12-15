@@ -793,6 +793,25 @@ describe('FootballRepository (integration)', () => {
         }
     });
 
+    it('finds ingested match ids for the requested league and season only', async () => {
+        const first = buildDataset('match-1');
+        const second = buildDataset('match-2');
+        const otherSeason = buildDataset('match-3');
+        otherSeason.match.season = '2025/2026';
+
+        for (const dataset of [first, second, otherSeason]) {
+            await repository.saveMatch(league, dataset);
+        }
+
+        expect(
+            await repository.findIngestedMatchIds(league.leagueId, '2026/2027'),
+        ).toEqual(new Set([first.match.matchId, second.match.matchId]));
+
+        expect(
+            await repository.findIngestedMatchIds(id('other-league'), '2026/2027'),
+        ).toEqual(new Set());
+    });
+
     it('rejects league metadata that does not match the dataset', async () => {
         const dataset = buildDataset();
         const otherLeague = { ...league, leagueId: id('other-league') };

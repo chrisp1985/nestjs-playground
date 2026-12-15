@@ -21,6 +21,40 @@ import {
 
 type PitchApiDataParser<T> = (data: unknown, endpoint: string) => T;
 
+/**
+ * Raised for a non-2xx PitchAPI response. Carries the HTTP status so callers
+ * can tell provider-wide conditions (authentication, rate limiting) from
+ * failures specific to one request. The request path is kept for diagnostics;
+ * the API key is sent only as a header and so never appears here.
+ */
+export class PitchApiHttpError extends Error {
+    constructor(
+        readonly endpoint: string,
+        readonly status: number,
+        /** Seconds from a numeric Retry-After header, when the provider sent one. */
+        readonly retryAfterSeconds: number | null = null,
+    ) {
+        super(`PitchAPI request failed: HTTP ${status}`);
+        this.name = 'PitchApiHttpError';
+    }
+
+    get isAuthenticationFailure(): boolean {
+        return this.status === 401 || this.status === 403;
+    }
+
+    get isRateLimited(): boolean {
+        return this.status === 429;
+    }
+}
+
+function parseRetryAfter(header: string | null): number | null {
+    if (header === null || !/^\d+$/.test(header.trim())) {
+        return null;
+    }
+
+    return Number(header.trim());
+}
+
 @Injectable()
 export class PitchApiClient {
     private readonly baseUrl: string;
@@ -107,8 +141,10 @@ export class PitchApiClient {
         );
 
         if (!response.ok) {
-            throw new Error(
-                `PitchAPI request failed: HTTP ${response.status}`,
+            throw new PitchApiHttpError(
+                path,
+                response.status,
+                parseRetryAfter(response.headers.get('retry-after')),
             );
         }
 

@@ -7,7 +7,7 @@ import {
     it,
     vi,
 } from 'vitest';
-import { PitchApiClient } from './pitch-api.client.js';
+import { PitchApiClient, PitchApiHttpError } from './pitch-api.client.js';
 import { PitchApiValidationError } from './pitch-api.validation.js';
 
 function buildMatch(id: string): Record<string, unknown> {
@@ -106,6 +106,44 @@ describe('PitchApiClient', () => {
             'PitchAPI request failed: HTTP 429',
         );
     });
+
+    it('preserves the HTTP status and Retry-After in the error', async () => {
+        fetchMock.mockResolvedValue(
+            new Response(null, {
+                status: 429,
+                headers: { 'Retry-After': '30' },
+            }),
+        );
+
+        const error = await client
+            .getMatchLineups('match-1')
+            .catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(PitchApiHttpError);
+        expect(error).toMatchObject({
+            status: 429,
+            endpoint: '/matches/match-1/lineups',
+            retryAfterSeconds: 30,
+            isRateLimited: true,
+            isAuthenticationFailure: false,
+        });
+        expect(String(error)).not.toContain('test-api-key');
+    });
+
+    it.each([401, 403])(
+        'identifies HTTP %i as an authentication failure',
+        async (status) => {
+            fetchMock.mockResolvedValue(new Response(null, { status }));
+
+            await expect(
+                client.getMatchPlayerStats('match-1'),
+            ).rejects.toMatchObject({
+                status,
+                isAuthenticationFailure: true,
+                retryAfterSeconds: null,
+            });
+        },
+    );
 
     it('propagates network errors', async () => {
         fetchMock.mockRejectedValue(

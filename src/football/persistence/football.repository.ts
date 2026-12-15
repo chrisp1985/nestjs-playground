@@ -52,6 +52,25 @@ export class FootballRepository {
             await insertSnapshot(manager, dataset);
         });
     }
+
+    /**
+     * Ids of the matches already stored for a league and season. A stored
+     * match always has its full snapshot, because saveMatch writes both in
+     * one transaction.
+     */
+    async findIngestedMatchIds(
+        leagueId: string,
+        season: string,
+    ): Promise<Set<string>> {
+        const rows: { match_id: string }[] = await this.dataSource.query(
+            `SELECT match_id
+            FROM football_matches
+            WHERE league_id = $1 AND season = $2`,
+            [leagueId, season],
+        );
+
+        return new Set(rows.map((row) => row.match_id));
+    }
 }
 
 function assertConsistent(

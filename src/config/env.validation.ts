@@ -2,13 +2,17 @@ import Joi from 'joi';
 
 // Checked once at startup: the app refuses to boot if a required variable is
 // missing or malformed, rather than failing on first use.
-export const envValidationSchema = Joi.object({
-  PORT: Joi.number().port().default(8082),
+export const databaseEnvValidationKeys = {
   DB_HOST: Joi.string().required(),
   DB_PORT: Joi.number().port().default(5432),
   DB_NAME: Joi.string().required(),
   DB_USER: Joi.string().required(),
   DB_PASSWORD: Joi.string().required(),
+};
+
+export const envValidationSchema = Joi.object({
+  PORT: Joi.number().port().default(8082),
+  ...databaseEnvValidationKeys,
   CORS_ORIGIN: Joi.string()
     .uri({ scheme: ['http', 'https'] })
     .default('http://localhost:5173'),
@@ -18,4 +22,14 @@ export const envValidationSchema = Joi.object({
   AGENT_EXECUTION_QUEUE_URL: Joi.string()
     .uri({ scheme: ['https'] })
     .required(),    
+});
+
+// Standalone football ingestion needs the database and PitchAPI only, not the
+// HTTP server's queues.
+export const footballIngestionEnvValidationSchema = Joi.object({
+  ...databaseEnvValidationKeys,
+  PITCH_API_BASE_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .required(),
+  PITCH_API_KEY: Joi.string().required(),
 });
