@@ -187,16 +187,45 @@ describe('PitchApiClient', () => {
         expect((error as Error).message).not.toContain('example.com');
     });
 
-    it('validates only the envelope for match detail endpoints', async () => {
-        const lineups = [{ anything: 'goes' }];
+    it.each([
+        ['getMatchLineups', '/matches/match-1/lineups', 'must be an object (received array)'],
+        ['getMatchPlayerStats', '/matches/match-1/players', 'must be an array (received object)'],
+        ['getMatchAdvancedStats', '/matches/match-1/advanced', 'must be an object (received array)'],
+        ['getMatchAdvancedPlayerStats', '/matches/match-1/advanced/players', 'must be an object (received array)'],
+    ] as const)(
+        'validates the data payload of %s',
+        async (method, path, reason) => {
+            fetchMock.mockResolvedValue(
+                Response.json({
+                    data:
+                        method === 'getMatchPlayerStats'
+                            ? { anything: 'goes' }
+                            : [{ anything: 'goes' }],
+                }),
+            );
 
+            await expect(client[method]('match-1')).rejects.toThrow(
+                `PitchAPI response validation failed for ${path}: data ${reason}`,
+            );
+        },
+    );
+
+    it('returns validated match detail data', async () => {
         fetchMock.mockResolvedValue(
-            Response.json({ data: lineups }),
+            Response.json({ data: { match_id: 'match-1', teams: [] } }),
         );
 
         await expect(
-            client.getMatchLineups('match-1'),
-        ).resolves.toEqual(lineups);
+            client.getMatchAdvancedStats('match-1'),
+        ).resolves.toEqual({ match_id: 'match-1', teams: [] });
+        expect(fetchMock).toHaveBeenCalledWith(
+            'https://example.com/v1/matches/match-1/advanced',
+            expect.anything(),
+        );
+    });
+
+    it('rejects a match detail response without the data envelope', async () => {
+        const lineups = [{ anything: 'goes' }];
 
         fetchMock.mockResolvedValue(Response.json({ lineups }));
 

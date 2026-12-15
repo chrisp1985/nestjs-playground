@@ -60,7 +60,6 @@ import {
     AcademyModule,
     MetricsModule,
     ScoutingModule,
-    AgentModule,
     AcademyAssessmentModule,
     AgentModule,
     AgentRunModule,

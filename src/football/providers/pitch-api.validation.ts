@@ -56,7 +56,7 @@ function describe(value: unknown): string {
     return typeof value;
 }
 
-function fail(
+export function fail(
     endpoint: string,
     field: string,
     expected: string,
@@ -69,7 +69,7 @@ function fail(
     );
 }
 
-function requireObject(
+export function requireObject(
     value: unknown,
     endpoint: string,
     field: string,
@@ -81,7 +81,7 @@ function requireObject(
     return value;
 }
 
-function requireNonBlankString(
+export function requireNonBlankString(
     value: unknown,
     endpoint: string,
     field: string,
@@ -93,7 +93,7 @@ function requireNonBlankString(
     return value;
 }
 
-function requireNullableString(
+export function requireNullableString(
     value: unknown,
     endpoint: string,
     field: string,
@@ -143,7 +143,7 @@ export function parsePitchApiEnvelope(
     return envelope.data;
 }
 
-function parseTeam(
+export function parseTeam(
     value: unknown,
     endpoint: string,
     field: string,

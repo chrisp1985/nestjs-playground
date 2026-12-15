@@ -1,6 +1,18 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { PitchApiMatch } from './pitch-api.types.js';
+import {
+    parseMatchAdvancedPlayerStatsResponse,
+    parseMatchAdvancedStatsResponse,
+    parseMatchLineupsResponse,
+    parseMatchPlayerStatsResponse,
+} from './pitch-api-match-detail.validation.js';
+import type {
+    PitchApiMatch,
+    PitchApiMatchAdvancedPlayerStats,
+    PitchApiMatchAdvancedStats,
+    PitchApiMatchLineups,
+    PitchApiMatchPlayerStats,
+} from './pitch-api.types.js';
 import {
     parsePitchApiEnvelope,
     parsePlayedMatchesResponse,
@@ -8,8 +20,6 @@ import {
 } from './pitch-api.validation.js';
 
 type PitchApiDataParser<T> = (data: unknown, endpoint: string) => T;
-
-const passThroughData: PitchApiDataParser<unknown> = (data) => data;
 
 @Injectable()
 export class PitchApiClient {
@@ -45,33 +55,39 @@ export class PitchApiClient {
         return response.matches;
     }
 
-    async getMatchLineups(matchId: string): Promise<unknown> {
+    async getMatchLineups(
+        matchId: string,
+    ): Promise<PitchApiMatchLineups> {
         return this.get(
             `/matches/${encodeURIComponent(matchId)}/lineups`,
-            passThroughData,
+            parseMatchLineupsResponse,
         );
     }
 
-    async getMatchPlayerStats(matchId: string): Promise<unknown> {
+    async getMatchPlayerStats(
+        matchId: string,
+    ): Promise<PitchApiMatchPlayerStats> {
         return this.get(
             `/matches/${encodeURIComponent(matchId)}/players`,
-            passThroughData,
+            parseMatchPlayerStatsResponse,
         );
     }
 
-    async getMatchAdvancedStats(matchId: string): Promise<unknown> {
+    async getMatchAdvancedStats(
+        matchId: string,
+    ): Promise<PitchApiMatchAdvancedStats> {
         return this.get(
             `/matches/${encodeURIComponent(matchId)}/advanced`,
-            passThroughData,
+            parseMatchAdvancedStatsResponse,
         );
     }
 
     async getMatchAdvancedPlayerStats(
         matchId: string,
-    ): Promise<unknown> {
+    ): Promise<PitchApiMatchAdvancedPlayerStats> {
         return this.get(
             `/matches/${encodeURIComponent(matchId)}/advanced/players`,
-            passThroughData,
+            parseMatchAdvancedPlayerStatsResponse,
         );
     }
 
