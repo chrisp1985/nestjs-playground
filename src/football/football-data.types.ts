@@ -18,6 +18,16 @@ export type FootballJsonValue =
 
 export type FootballJsonObject = { [key: string]: FootballJsonValue };
 
+/**
+ * football_leagues. Supplied separately from the match dataset because the
+ * provider's match-detail responses carry only the league identifier.
+ */
+export interface FootballLeague {
+    leagueId: string;
+    name: string;
+    country: string | null;
+}
+
 /** football_clubs */
 export interface FootballClub {
     clubId: string;
