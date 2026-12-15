@@ -8,6 +8,28 @@ import {
     vi,
 } from 'vitest';
 import { PitchApiClient } from './pitch-api.client.js';
+import { PitchApiValidationError } from './pitch-api.validation.js';
+
+function buildMatch(id: string): Record<string, unknown> {
+    return {
+        id,
+        date: '2026-08-15',
+        time_utc: '14:00',
+        status: 'played',
+        home_team: {
+            id: 'team-home',
+            name: 'Home FC',
+            image_url: 'https://example.com/home.png',
+        },
+        away_team: {
+            id: 'team-away',
+            name: 'Away FC',
+            image_url: null,
+        },
+        score_home: 2,
+        score_away: 1,
+    };
+}
 
 describe('PitchApiClient', () => {
     let client: PitchApiClient;
@@ -30,10 +52,7 @@ describe('PitchApiClient', () => {
     });
 
     it('returns played matches', async () => {
-        const matches = [
-            { id: 'match-1' },
-            { id: 'match-2' },
-        ];
+        const matches = [buildMatch('match-1'), buildMatch('match-2')];
 
         fetchMock.mockResolvedValue(
             Response.json({
@@ -114,5 +133,77 @@ describe('PitchApiClient', () => {
         );
 
         expect(result).toEqual([]);
+    });
+
+    it('rejects a played match with a missing required field', async () => {
+        const { id: _omitted, ...matchWithoutId } = buildMatch('match-1');
+
+        fetchMock.mockResolvedValue(
+            Response.json({
+                data: { matches: [matchWithoutId] },
+            }),
+        );
+
+        await expect(
+            client.getPlayedMatches('league-1', '2026/2027'),
+        ).rejects.toThrow(
+            'PitchAPI response validation failed for /leagues/league-1/matches?season=2026%2F2027&status=played: data.matches[0].id must be a non-empty string (received missing)',
+        );
+    });
+
+    it('rejects a response without the data envelope', async () => {
+        fetchMock.mockResolvedValue(
+            Response.json({ matches: [] }),
+        );
+
+        await expect(
+            client.getPlayedMatches('league-1', '2026/2027'),
+        ).rejects.toThrow(PitchApiValidationError);
+    });
+
+    it('rejects a response body that is not valid JSON', async () => {
+        fetchMock.mockResolvedValue(
+            new Response('<html>Bad gateway</html>', { status: 200 }),
+        );
+
+        await expect(
+            client.getPlayedMatches('league-1', '2026/2027'),
+        ).rejects.toThrow(
+            'PitchAPI response validation failed for /leagues/league-1/matches?season=2026%2F2027&status=played: response body must be valid JSON',
+        );
+    });
+
+    it('does not include the API key or base URL in validation errors', async () => {
+        fetchMock.mockResolvedValue(
+            Response.json({ data: { matches: 'not-an-array' } }),
+        );
+
+        const error = await client
+            .getPlayedMatches('league-1', '2026/2027')
+            .catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(PitchApiValidationError);
+        expect((error as Error).message).not.toContain('test-api-key');
+        expect((error as Error).message).not.toContain('example.com');
+    });
+
+    it('validates only the envelope for match detail endpoints', async () => {
+        const lineups = [{ anything: 'goes' }];
+
+        fetchMock.mockResolvedValue(
+            Response.json({ data: lineups }),
+        );
+
+        await expect(
+            client.getMatchLineups('match-1'),
+        ).resolves.toEqual(lineups);
+
+        fetchMock.mockResolvedValue(Response.json({ lineups }));
+
+        await expect(
+            client.getMatchLineups('match-1'),
+        ).rejects.toThrow(
+            'PitchAPI response validation failed for /matches/match-1/lineups: data must be present (received missing)',
+        );
     });
 });

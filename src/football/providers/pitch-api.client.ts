@@ -1,10 +1,15 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type {
-    PitchApiResponse,
-    PitchApiMatch,
-    PitchApiMatchesResponse,
-} from './pitch-api.types.js';
+import type { PitchApiMatch } from './pitch-api.types.js';
+import {
+    parsePitchApiEnvelope,
+    parsePlayedMatchesResponse,
+    PitchApiValidationError,
+} from './pitch-api.validation.js';
+
+type PitchApiDataParser<T> = (data: unknown, endpoint: string) => T;
+
+const passThroughData: PitchApiDataParser<unknown> = (data) => data;
 
 @Injectable()
 export class PitchApiClient {
@@ -32,41 +37,48 @@ export class PitchApiClient {
             status: 'played',
         });
 
-        const response =
-            await this.get<PitchApiMatchesResponse>(
-                `/leagues/${encodeURIComponent(leagueId)}/matches?${params}`,
-            );
+        const response = await this.get(
+            `/leagues/${encodeURIComponent(leagueId)}/matches?${params}`,
+            parsePlayedMatchesResponse,
+        );
 
         return response.matches;
     }
 
     async getMatchLineups(matchId: string): Promise<unknown> {
-        return this.get<unknown>(
+        return this.get(
             `/matches/${encodeURIComponent(matchId)}/lineups`,
+            passThroughData,
         );
     }
 
     async getMatchPlayerStats(matchId: string): Promise<unknown> {
-        return this.get<unknown>(
+        return this.get(
             `/matches/${encodeURIComponent(matchId)}/players`,
+            passThroughData,
         );
     }
 
     async getMatchAdvancedStats(matchId: string): Promise<unknown> {
-        return this.get<unknown>(
+        return this.get(
             `/matches/${encodeURIComponent(matchId)}/advanced`,
+            passThroughData,
         );
     }
 
     async getMatchAdvancedPlayerStats(
         matchId: string,
     ): Promise<unknown> {
-        return this.get<unknown>(
+        return this.get(
             `/matches/${encodeURIComponent(matchId)}/advanced/players`,
+            passThroughData,
         );
-    }    
+    }
 
-    private async get<T>(path: string): Promise<T> {
+    private async get<T>(
+        path: string,
+        parseData: PitchApiDataParser<T>,
+    ): Promise<T> {
         const response = await fetch(
             `${this.baseUrl}${path}`,
             {
@@ -84,9 +96,23 @@ export class PitchApiClient {
             );
         }
 
-        const body =
-            (await response.json()) as PitchApiResponse<T>;
+        let body: unknown;
 
-        return body.data;
+        try {
+            body = await response.json();
+        } catch (error) {
+            // Abort/timeout and stream errors are not malformed bodies.
+            if (!(error instanceof SyntaxError)) {
+                throw error;
+            }
+
+            throw new PitchApiValidationError(
+                path,
+                'response body',
+                'must be valid JSON',
+            );
+        }
+
+        return parseData(parsePitchApiEnvelope(body, path), path);
     }
 }
