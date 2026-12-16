@@ -8,6 +8,8 @@ import { PlayerAggregationRepository } from './statistics/player-aggregation.rep
 import { PlayerStatisticsService } from './statistics/player-statistics.service.js';
 import { SquadAnalysisRepository } from './squad/squad-analysis.repository.js';
 import { SquadAnalysisService } from './squad/squad-analysis.service.js';
+import { TeamTacticalRepository } from './tactics/team-tactical.repository.js';
+import { TeamTacticalService } from './tactics/team-tactical.service.js';
 
 @Module({
     imports: [ConfigModule],
@@ -20,6 +22,8 @@ import { SquadAnalysisService } from './squad/squad-analysis.service.js';
         PlayerStatisticsService,
         SquadAnalysisRepository,
         SquadAnalysisService,
+        TeamTacticalRepository,
+        TeamTacticalService,
     ],
     exports: [
         PitchApiClient,
@@ -30,6 +34,8 @@ import { SquadAnalysisService } from './squad/squad-analysis.service.js';
         PlayerStatisticsService,
         SquadAnalysisRepository,
         SquadAnalysisService,
+        TeamTacticalRepository,
+        TeamTacticalService,
     ],
 })
 export class FootballModule {}
