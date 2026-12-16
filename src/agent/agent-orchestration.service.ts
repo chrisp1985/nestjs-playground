@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type Anthropic from '@anthropic-ai/sdk';
 import { AgentLlmService } from './agent-llm.service.js';
 import { AgentToolRegistry } from './agent-tool-registry.service.js';
+import { toolFailureMessage } from './types/agent-tool-error.js';
 
 import type {
     AgentRunOptions,
@@ -28,6 +29,12 @@ export class AgentOrchestrationService {
     ): Promise<AgentRunResult> {
         const startedAt = performance.now();
 
+        // Resolved first: an allowlist naming an unregistered tool is a
+        // configuration error and fails before anything is started.
+        const toolScope = this.toolRegistry.scope(
+            options.allowedTools,
+        );
+
         const signal = AbortSignal.timeout(
             options.timeoutMs,
         );
@@ -39,7 +46,7 @@ export class AgentOrchestrationService {
             },
         ];
 
-        const tools = this.toolRegistry.getDefinitions();
+        const tools = toolScope.definitions;
 
         const usage: AgentRunUsage = {
             llmCalls: 0,
@@ -160,7 +167,7 @@ export class AgentOrchestrationService {
                     );
                 }
 
-                                const toolCalls = response.content.filter(
+                const toolCalls = response.content.filter(
                     (block) => block.type === 'tool_use',
                 );
 
@@ -221,7 +228,7 @@ export class AgentOrchestrationService {
 
                     try {
                         const result =
-                            await this.toolRegistry.execute(
+                            await toolScope.execute(
                                 toolCall.name,
                                 toolCall.input,
                             );
@@ -244,11 +251,13 @@ export class AgentOrchestrationService {
                             input: toolCall.input,
                             result: JSON.parse(serialised),
                         });
-                    } catch {
+                    } catch (toolError: unknown) {
                         signal.throwIfAborted();
 
+                        // Only AgentToolError messages are passed on;
+                        // anything else may hold internal details.
                         const error =
-                            'Tool execution failed';
+                            toolFailureMessage(toolError);
 
                         await emit({
                             type: 'tool_failed',

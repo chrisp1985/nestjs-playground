@@ -14,12 +14,17 @@ import type {
 } from './agent-llm.service.js';
 
 import type { AgentTool } from './types/agent-tool.type.js';
+import { AgentToolError } from './types/agent-tool-error.js';
 import type { AgentRunOptions } from './types/agent-run.type.js';
 import type { AgentEvent } from './types/agent-event.type.js';
 
 const defaultOptions: AgentRunOptions = {
     systemPrompt: 'Assess academy players.',
     userPrompt: 'Assess ACA-001',
+    allowedTools: [
+        'get_academy_player',
+        'search_academy_policies',
+    ],
     maxIterations: 8,
     maxOutputTokensPerCall: 2048,
     maxToolCalls: 12,
@@ -98,9 +103,22 @@ function setup() {
         execute: vi.fn<AgentTool['execute']>(),
     } satisfies AgentTool;
 
+    // Registered, but outside the academy workflow's allowlist.
+    const squadTool = {
+        definition: {
+            name: 'get_squad_analysis',
+            description: 'Analyse an observed squad',
+            input_schema: {
+                type: 'object',
+            },
+        },
+        execute: vi.fn<AgentTool['execute']>(),
+    } satisfies AgentTool;
+
     const registry = new AgentToolRegistry([
         playerTool,
         policyTool,
+        squadTool,
     ]);
 
     const service = new AgentOrchestrationService(
@@ -113,6 +131,7 @@ function setup() {
         complete,
         playerTool,
         policyTool,
+        squadTool,
     };
 }
 
@@ -506,4 +525,199 @@ describe('AgentOrchestrationService', () => {
                 'agent_completed',
             ]);
     });
-});    
+
+    describe('tool allowlist', () => {
+        it('presents only the allowed tools to the LLM', async () => {
+            const { service, complete } = setup();
+
+            complete.mockResolvedValueOnce(textResponse('Done'));
+
+            await service.run(defaultOptions);
+
+            expect(
+                complete.mock.calls[0][0].tools.map((tool) => tool.name),
+            ).toEqual([
+                'get_academy_player',
+                'search_academy_policies',
+            ]);
+        });
+
+        it('presents a different workflow only its own tools', async () => {
+            const { service, complete } = setup();
+
+            complete.mockResolvedValueOnce(textResponse('Done'));
+
+            await service.run({
+                ...defaultOptions,
+                allowedTools: ['get_squad_analysis'],
+            });
+
+            expect(
+                complete.mock.calls[0][0].tools.map((tool) => tool.name),
+            ).toEqual(['get_squad_analysis']);
+        });
+
+        it('refuses a registered but unauthorised tool call without running it', async () => {
+            const { service, complete, squadTool } = setup();
+            const message =
+                'not_permitted: Tool "get_squad_analysis" is not available in this workflow';
+
+            complete
+                .mockResolvedValueOnce(
+                    toolResponse(
+                        'toolu_squad',
+                        'get_squad_analysis',
+                        { clubId: 'c_1', season: '2026/2027' },
+                    ),
+                )
+                .mockImplementationOnce(async (request) => {
+                    expect(request.messages.at(-1)).toEqual({
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'tool_result',
+                                tool_use_id: 'toolu_squad',
+                                content: message,
+                                is_error: true,
+                            },
+                        ],
+                    });
+
+                    return textResponse('Cannot use that tool');
+                });
+
+            const events: AgentEvent[] = [];
+            const result = await service.run(
+                defaultOptions,
+                (event) => {
+                    events.push(event);
+                },
+            );
+
+            expect(squadTool.execute).not.toHaveBeenCalled();
+            expect(result.successfulTools).toEqual([]);
+            expect(result.usage.toolCalls).toBe(1);
+            // The usual event sequence, so the timeline shows the refusal.
+            expect(
+                events
+                    .filter((event) => 'toolCallId' in event)
+                    .map((event) => event.type),
+            ).toEqual([
+                'tool_requested',
+                'tool_started',
+                'tool_failed',
+            ]);
+            expect(events).toContainEqual(
+                expect.objectContaining({
+                    type: 'tool_failed',
+                    toolName: 'get_squad_analysis',
+                    error: message,
+                }),
+            );
+        });
+
+        it('fails before any LLM call when the allowlist names an unregistered tool', async () => {
+            const { service, complete } = setup();
+            const onEvent = vi.fn();
+
+            await expect(
+                service.run(
+                    {
+                        ...defaultOptions,
+                        allowedTools: ['get_wages'],
+                    },
+                    onEvent,
+                ),
+            ).rejects.toThrow(
+                'Agent tool allowlist names unregistered tools: get_wages',
+            );
+
+            expect(complete).not.toHaveBeenCalled();
+            expect(onEvent).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('tool errors', () => {
+        it('passes an AgentToolError message to the LLM and the timeline', async () => {
+            const { service, complete, playerTool } = setup();
+            const message =
+                'invalid_input: playerId must be a non-empty string';
+
+            playerTool.execute.mockRejectedValue(
+                new AgentToolError(
+                    'invalid_input',
+                    'playerId must be a non-empty string',
+                ),
+            );
+
+            complete
+                .mockResolvedValueOnce(
+                    toolResponse(
+                        'toolu_player',
+                        'get_academy_player',
+                        { playerId: '' },
+                    ),
+                )
+                .mockImplementationOnce(async (request) => {
+                    expect(request.messages.at(-1)).toMatchObject({
+                        content: [
+                            {
+                                tool_use_id: 'toolu_player',
+                                content: message,
+                                is_error: true,
+                            },
+                        ],
+                    });
+
+                    return textResponse('Retry needed');
+                });
+
+            const events: AgentEvent[] = [];
+
+            await service.run(defaultOptions, (event) => {
+                events.push(event);
+            });
+
+            expect(events).toContainEqual(
+                expect.objectContaining({
+                    type: 'tool_failed',
+                    error: message,
+                }),
+            );
+        });
+
+        it('never passes internal error details to the LLM', async () => {
+            const { service, complete, playerTool } = setup();
+
+            playerTool.execute.mockRejectedValue(
+                new Error(
+                    'password authentication failed for user "postgres" at SELECT * FROM football_players',
+                ),
+            );
+
+            complete
+                .mockResolvedValueOnce(
+                    toolResponse(
+                        'toolu_player',
+                        'get_academy_player',
+                        { playerId: 'ACA-001' },
+                    ),
+                )
+                .mockResolvedValueOnce(textResponse('Unavailable'));
+
+            const events: AgentEvent[] = [];
+
+            await service.run(defaultOptions, (event) => {
+                events.push(event);
+            });
+
+            const secondCall = JSON.stringify(complete.mock.calls[1][0]);
+
+            expect(secondCall).toContain('Tool execution failed');
+            expect(secondCall).not.toMatch(/password|SELECT|postgres/);
+            expect(JSON.stringify(events)).not.toMatch(
+                /password|SELECT|postgres/,
+            );
+        });
+    });
+});

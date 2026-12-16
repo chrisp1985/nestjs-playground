@@ -38,7 +38,7 @@ export { InvalidTransferCandidateSearchError } from './transfer-candidate.valida
 /** Below this many ingested matches in scope, samples are flagged as small. */
 export const SMALL_SAMPLE_MATCHES = 10;
 
-const MOST_RECENT_CLUB_BASIS =
+export const MOST_RECENT_CLUB_BASIS =
   'The club the player represented in their latest appearance in the locally ingested data for the season, in any league. It does not establish current registration.';
 
 /**

@@ -1,6 +1,12 @@
 export type AgentRunOptions = {
     systemPrompt: string;
     userPrompt: string;
+    /**
+     * The registered tools this run may use. Only these are presented to
+     * the LLM and only these can be dispatched; required so that no
+     * workflow is given every registered tool by default.
+     */
+    allowedTools: readonly string[];
     maxIterations: number;
     maxOutputTokensPerCall: number;
     maxToolCalls: number;
