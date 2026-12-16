@@ -304,7 +304,7 @@ function buildCoverage(
   };
 }
 
-const STANDING_LIMITATIONS: readonly SquadLimitation[] = [
+export const STANDING_LIMITATIONS: readonly SquadLimitation[] = [
   {
     code: 'observed_not_authoritative_squad',
     message:

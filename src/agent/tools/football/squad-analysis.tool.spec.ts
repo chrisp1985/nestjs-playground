@@ -140,24 +140,30 @@ describe('SquadAnalysisTool', () => {
             status: 'appeared',
             lastNamedDate: '2026-08-02',
             lastAppearanceDate: '2026-08-02',
-            positions: {
-                lineupStarts: 2,
-                primary: {
-                    position: 'goalkeeper',
-                    starts: 1,
-                    shareOfStartsPct: 50,
-                    lastStartDate: '2026-08-01',
-                },
-                unknownStarts: 1,
-                startedPctOfClubMatches: 100,
+            primaryPosition: 'goalkeeper',
+            // The second start's position is unknown, so no tie.
+            primaryTied: false,
+            startedPctOfClubMatches: 100,
+            appearances: {
+                matches: 2,
+                starts: 2,
+                matchesWithLineupData: 2,
+                minutesPlayed: { total: 180, matchesWithData: 2 },
             },
-            appearances: { matches: 2, starts: 2 },
         });
-        expect(bench).toMatchObject({
+        expect(bench).toEqual({
+            playerId: 'p_bench',
+            name: 'Bench',
             status: 'named_without_appearance',
+            matchdaySquads: 2,
             matchdaySquadsWithoutAppearance: 2,
+            lastNamedDate: '2026-08-02',
             lastAppearanceDate: null,
-            positions: { lineupStarts: 0, primary: null },
+            // No appearance: counts are zero, minutes stay unreported.
+            appearances: expect.objectContaining({ matches: 0, starts: 0 }),
+            primaryPosition: null,
+            primaryTied: false,
+            startedPctOfClubMatches: 0,
         });
 
         const { positionalAnalysis } = result;
@@ -174,7 +180,6 @@ describe('SquadAnalysisTool', () => {
                         name: 'Keeper',
                         starts: 1,
                         shareOfPositionStartsPct: 100,
-                        shareOfClubMatchesPct: 50,
                         lastStartDate: '2026-08-01',
                     },
                 ],
@@ -189,21 +194,72 @@ describe('SquadAnalysisTool', () => {
             missingPositionId: 0,
             unrecognisedPositionIds: [{ positionId: 999, starts: 1 }],
         });
-        expect(result.positionMappingStatus).toBe('provisional');
         expect(result.coverage.startingSlots).toEqual({
             total: 2,
             mappedPosition: 1,
             missingPositionId: 0,
             unrecognisedPositionId: 1,
         });
-        expect(result.limitations.map((l) => l.code)).toEqual(
-            expect.arrayContaining([
-                'observed_not_authoritative_squad',
-                'historical_membership_not_current',
-                'formation_slot_not_natural_position',
-                'unknown_starting_positions',
-            ]),
+        // Standing caveats are codes, explained once in the description;
+        // data-dependent limitations keep their messages.
+        expect(result.standingLimitations).toEqual([
+            'observed_not_authoritative_squad',
+            'historical_membership_not_current',
+            'absence_not_interpreted',
+            'formation_slot_not_natural_position',
+            'minutes_not_attributed_to_positions',
+            'provisional_position_mapping',
+            'no_depth_judgement',
+        ]);
+        expect(result.limitations).toEqual([
+            {
+                code: 'unknown_starting_positions',
+                message: expect.stringContaining('1 of 2 starting slots'),
+            },
+        ]);
+    });
+
+    it('leaves per-player metrics to get_player_statistics', async () => {
+        const result = await tool.execute({ clubId: 'c_1', season: SEASON });
+        const [keeper] = result.observedSquad;
+
+        // Summaries carry no metric tables, coverage blocks or duplicated
+        // position frequencies (those are in positionalAnalysis).
+        for (const field of [
+            'totals',
+            'per90',
+            'averages',
+            'weightedAverages',
+            'coverage',
+            'positions',
+        ]) {
+            expect(keeper).not.toHaveProperty(field);
+        }
+        expect(tool.definition.description).toContain('get_player_statistics');
+        expect(tool.definition.description).toMatch(
+            /no\s+per-player performance metrics/,
         );
+    });
+
+    it('preserves unreported minutes as null, not zero', async () => {
+        const base = evidence();
+
+        loadEvidence.mockResolvedValue({
+            ...base,
+            aggregates: [
+                {
+                    ...base.aggregates[0],
+                    minutesPlayed: { total: null, matchesWithData: 0 },
+                },
+            ],
+        });
+
+        const result = await tool.execute({ clubId: 'c_1', season: SEASON });
+
+        expect(result.observedSquad[0].appearances.minutesPlayed).toEqual({
+            total: null,
+            matchesWithData: 0,
+        });
     });
 
     it('reports a known club without matches with its limitation', async () => {

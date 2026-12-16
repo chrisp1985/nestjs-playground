@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { AgentOrchestrationService } from '../agent/agent-orchestration.service.js';
+import { ACADEMY_PROMOTION_TOOLS } from '../agent/agent-tool-sets.js';
 
 import type { AgentEventHandler } from '../agent/types/agent-event.type.js';
 import type { AgentRunUsage } from '../agent/types/agent-run.type.js';
@@ -46,6 +47,7 @@ export class AcademyPromotionAssessmentService {
                     ACADEMY_PROMOTION_SYSTEM_PROMPT,
                 userPrompt:
                     `Assess the academy player with identifier ${JSON.stringify(subjectId)}`,
+                allowedTools: ACADEMY_PROMOTION_TOOLS,
                 maxIterations: 8,
                 maxOutputTokensPerCall: 2048,
                 maxToolCalls: 12,

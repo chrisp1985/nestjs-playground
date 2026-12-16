@@ -106,13 +106,23 @@ function metricsWithBasis(basis: MinutesBasis): PlayerMetricKey[] {
     ];
 }
 
-/** Player metric semantics, generated from the shared metric catalogue. */
-export const PLAYER_METRIC_GLOSSARY =
+/**
+ * Player metric units and minutes bases, generated from the shared metric
+ * catalogue: what every tool reporting player metrics needs.
+ */
+export const PLAYER_METRIC_UNITS_NOTE =
     'Player metrics. Standard feed, per-90 over minutes_played: ' +
     `${describeMetrics(metricsWithBasis('minutes_played'))}. ` +
     'Advanced feed, per-90 over advanced_minutes_played (the advanced ' +
     'feed\'s own minutes, which include stoppage time): ' +
-    `${describeMetrics(metricsWithBasis('advanced_minutes_played'))}. ` +
+    `${describeMetrics(metricsWithBasis('advanced_minutes_played'))}.`;
+
+/**
+ * Player metric semantics, including the layout of compactPlayerMetrics
+ * (totals, per90, averages, coverage), for the detailed statistics tool.
+ */
+export const PLAYER_METRIC_GLOSSARY =
+    `${PLAYER_METRIC_UNITS_NOTE} ` +
     `Additive metrics (${Object.keys(ADDITIVE_METRICS).join(', ')}) appear ` +
     'in `totals` (sum over appearances that reported them) and `per90` ' +
     '(over appearances that reported them with positive minutes in their ' +
@@ -322,6 +332,61 @@ export const OBSERVED_CLUB_EXPLANATION =
     'It does not establish current registration, contract or squad ' +
     'membership: transfers, loans and departures after the last ingested ' +
     'match, or in matches that were not ingested, are not visible.';
+
+// --- Limitations -------------------------------------------------------------
+
+export interface Limitation {
+    code: string;
+    message: string;
+}
+
+/**
+ * Splits a service's limitations into the data-dependent ones, kept in full,
+ * and the standing ones, which apply to every result and are reduced to their
+ * codes: the tool description explains them once, instead of every result
+ * repeating the same paragraphs.
+ */
+export function splitLimitations<T extends Limitation>(
+    limitations: readonly T[],
+    standing: readonly Limitation[],
+): { limitations: T[]; standingLimitations: string[] } {
+    const standingCodes = new Set(standing.map((item) => item.code));
+
+    return {
+        limitations: limitations.filter(
+            (item) => !standingCodes.has(item.code),
+        ),
+        standingLimitations: limitations
+            .filter((item) => standingCodes.has(item.code))
+            .map((item) => item.code),
+    };
+}
+
+export const STANDING_LIMITATIONS_NOTE =
+    'standingLimitations lists the codes of caveats that apply to every ' +
+    'result, as described here; limitations holds, in full, those that ' +
+    'depend on the data in scope.';
+
+// --- Summaries ---------------------------------------------------------------
+
+/** Minutes are a MinutesTotal: total is null when no appearance reported them. */
+export interface CompactAppearances {
+    matches: number;
+    starts: number;
+    matchesWithLineupData: number;
+    minutesPlayed: PlayerAppearanceSummary['minutesPlayed'];
+}
+
+export function compactAppearances(
+    appearances: PlayerAppearanceSummary,
+): CompactAppearances {
+    return {
+        matches: appearances.matches,
+        starts: appearances.starts,
+        matchesWithLineupData: appearances.matchesWithLineupData,
+        minutesPlayed: appearances.minutesPlayed,
+    };
+}
 
 export const RESULT_FORMAT_NOTE =
     'Null means not reported (not zero). Derived decimals rounded to ' +

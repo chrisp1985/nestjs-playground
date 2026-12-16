@@ -106,6 +106,11 @@ describe('AcademyPromotionAssessmentService', () => {
                 maxIterations: 8,
                 maxToolCalls: 12,
                 timeoutMs: 90_000,
+                // Exactly the academy tools: no football tools.
+                allowedTools: [
+                    'get_academy_player',
+                    'search_academy_policies',
+                ],
             }),
             undefined,
         );

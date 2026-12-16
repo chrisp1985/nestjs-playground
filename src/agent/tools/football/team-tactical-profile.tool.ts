@@ -3,7 +3,6 @@ import type Anthropic from '@anthropic-ai/sdk';
 import {
     AGGREGATION_METHOD_DESCRIPTIONS,
     TEAM_TACTICAL_METRICS,
-    type TeamMetricMethod,
 } from '../../../football/tactics/team-tactical-metrics.js';
 import type {
     MeanOfMatchValuesStatistic,
@@ -20,11 +19,17 @@ import type {
 } from '../../../football/tactics/team-tactical.dto.js';
 import {
     InvalidTeamTacticalQueryError,
+    STANDING_LIMITATIONS,
     TeamTacticalService,
 } from '../../../football/tactics/team-tactical.service.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
 import type { AgentTool } from '../../types/agent-tool.type.js';
-import { isoDate, round, RESULT_FORMAT_NOTE } from './football-tool-format.js';
+import {
+    isoDate,
+    round,
+    splitLimitations,
+    STANDING_LIMITATIONS_NOTE,
+} from './football-tool-format.js';
 import {
     idSchema,
     quoteId,
@@ -39,16 +44,22 @@ type TeamStatistic =
     | MeanOfMatchValuesStatistic
     | PooledRatioStatistic;
 
+/*
+ * The agent-facing projection of the team tactical profile. Each metric's
+ * aggregation method is stated once, in the tool description's catalogue,
+ * instead of in every metric of every result; the shape of a metric also
+ * identifies its method.
+ */
+
 export type CompactTeamMetric =
-    | { method: 'sum'; total: number | null; perMatch: number | null }
+    /** sum */
+    | { total: number | null; perMatch: number | null }
+    /** weighted_mean */
+    | { value: number | null; weightTotal: number | null }
+    /** mean_of_match_values */
+    | { value: number | null }
+    /** pooled_ratio */
     | {
-          method: 'weighted_mean';
-          value: number | null;
-          weightTotal: number | null;
-      }
-    | { method: 'mean_of_match_values'; value: number | null }
-    | {
-          method: 'pooled_ratio';
           value: number | null;
           numeratorTotal: number | null;
           denominatorTotal: number | null;
@@ -71,10 +82,9 @@ export interface TeamTacticalToolResult {
         frequencies: { formation: string; matches: number; proportion: number }[];
     };
     metrics: Record<string, Record<string, CompactTeamMetric>>;
-    aggregationMethods: Readonly<Record<TeamMetricMethod, string>>;
     coverage: TeamTacticalCoverage;
     limitations: TeamTacticalLimitation[];
-    format: string;
+    standingLimitations: string[];
 }
 
 /** Category: metric (method), from the tactical metric catalogue. */
@@ -86,6 +96,11 @@ const TACTICAL_METRIC_CATALOGUE = Object.entries(TEAM_TACTICAL_METRICS)
                 .join(', ')}`,
     )
     .join('; ');
+
+/** Method: explanation, from the tactical metric catalogue. */
+const AGGREGATION_METHODS_NOTE = Object.entries(AGGREGATION_METHOD_DESCRIPTIONS)
+    .map(([method, description]) => `${method}: ${description}`)
+    .join(' ');
 
 const TACTICAL_COVERAGE_NOTE =
     'Every metric is based on coverage.matchesWithAdvancedStatistics ' +
@@ -115,9 +130,17 @@ export class TeamTacticalProfileTool implements AgentTool {
             'ballRecoveryTime and sequenceTime are seconds; xag is expected ' +
             'assisted goals; fieldTilt, avgActionX, avgDefensiveActionX and ' +
             'directSpeed use the data provider\'s own definitions and scales. ' +
-            'aggregationMethods in the result explains each method; ' +
-            'mean_of_match_values is not a season-level ratio. ' +
-            `${TACTICAL_COVERAGE_NOTE} Fails with not_found for an unknown ` +
+            'Each metric is reported without its method, which is given ' +
+            'above; its fields follow from the method: sum {total, ' +
+            'perMatch}, weighted_mean {value, weightTotal}, ' +
+            'mean_of_match_values {value}, pooled_ratio {value, ' +
+            'numeratorTotal, denominatorTotal, meanOfMatchValues}. Methods: ' +
+            `${AGGREGATION_METHODS_NOTE} Null means not reported (not ` +
+            'zero); derived decimals are rounded to 3 places; dates are UTC ' +
+            `kick-off dates. ${TACTICAL_COVERAGE_NOTE} ` +
+            'Use it for the club context, then the squad and candidate ' +
+            `tools for players. ${STANDING_LIMITATIONS_NOTE} ` +
+            'Fails with not_found for an unknown ' +
             'clubId; a known club without ingested matches in scope returns ' +
             'an empty profile with a no_ingested_matches limitation.',
         input_schema: {
@@ -189,11 +212,28 @@ export function formatTeamTacticalProfile(
             })),
         },
         metrics: compactMetrics(profile.metrics),
-        aggregationMethods: AGGREGATION_METHOD_DESCRIPTIONS,
         coverage: profile.coverage,
-        limitations: profile.limitations,
-        format: `${RESULT_FORMAT_NOTE} ${TACTICAL_COVERAGE_NOTE}`,
+        ...splitLimitations(
+            profile.limitations.map(shortenLimitation),
+            STANDING_LIMITATIONS,
+        ),
     };
+}
+
+/**
+ * partial_metric_coverage repeats coverage.partialMetrics in prose; the
+ * result refers to it instead.
+ */
+function shortenLimitation(
+    limitation: TeamTacticalLimitation,
+): TeamTacticalLimitation {
+    return limitation.code === 'partial_metric_coverage'
+        ? {
+              ...limitation,
+              message:
+                  'Some metrics are missing from some matches with advanced statistics (see coverage.partialMetrics); their totals and averages cover only the matches that report them.',
+          }
+        : limitation;
 }
 
 function compactResults(summary: TeamResultSummary): TeamResultSummary {
@@ -206,7 +246,8 @@ function compactResults(summary: TeamResultSummary): TeamResultSummary {
 
 /**
  * Drops the per-metric coverage, which is recoverable from
- * coverage.partialMetrics, and the provider field paths.
+ * coverage.partialMetrics, the provider field paths and the method, which
+ * the tool description gives per metric.
  */
 function compactMetrics(
     metrics: TeamTacticalMetrics,
@@ -227,24 +268,20 @@ function compactMetric(statistic: TeamStatistic): CompactTeamMetric {
     switch (statistic.method) {
         case 'sum':
             return {
-                method: 'sum',
                 total: round(statistic.total),
                 perMatch: round(statistic.perMatch),
             };
         case 'weighted_mean':
             return {
-                method: 'weighted_mean',
                 value: round(statistic.value),
                 weightTotal: round(statistic.weightTotal),
             };
         case 'mean_of_match_values':
             return {
-                method: 'mean_of_match_values',
                 value: round(statistic.value),
             };
         case 'pooled_ratio':
             return {
-                method: 'pooled_ratio',
                 value: round(statistic.value),
                 numeratorTotal: round(statistic.numeratorTotal),
                 denominatorTotal: round(statistic.denominatorTotal),

@@ -177,6 +177,69 @@ describe('Football agent tools (integration)', () => {
             );
         });
 
+        it('search_transfer_candidates returns at most 10 compact summaries by default', async () => {
+            const result = (await scope().execute(
+                'search_transfer_candidates',
+                {
+                    season: '2026/2027',
+                    minMinutes: 0,
+                    sort: { metric: 'expectedGoals.per90' },
+                    includeMetrics: ['passAccuracy'],
+                },
+            )) as {
+                criteria: { limit: number };
+                returnedCandidates: number;
+                totalEligibleCandidates: number;
+                moreCandidatesAvailable: boolean;
+                summaryMetrics: string[];
+                candidates: Record<string, unknown>[];
+                standingLimitations: string[];
+            };
+
+            expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+            expect(result.criteria.limit).toBe(10);
+            expect(result.candidates.length).toBeLessThanOrEqual(10);
+            expect(result.moreCandidatesAvailable).toBe(
+                result.totalEligibleCandidates > result.returnedCandidates,
+            );
+            expect(result.summaryMetrics).toEqual([
+                'expectedGoals.per90',
+                'passAccuracy',
+            ]);
+            expect(result.standingLimitations).toContain('missing_is_not_zero');
+
+            for (const candidate of result.candidates) {
+                expect(Object.keys(candidate)).toEqual([
+                    'rank',
+                    'playerId',
+                    'name',
+                    'mostRecentObservedClub',
+                    'otherClubsInScope',
+                    'leagueIdsInScope',
+                    'lastAppearanceInScopeDate',
+                    'positions',
+                    'appearances',
+                    'metrics',
+                ]);
+                expect(Object.keys(candidate.metrics as object)).toEqual(
+                    result.summaryMetrics,
+                );
+            }
+        });
+
+        it('search_transfer_candidates enforces the agent limit of 20', async () => {
+            await expect(
+                scope().execute('search_transfer_candidates', {
+                    season: '2026/2027',
+                    minMinutes: 0,
+                    limit: 21,
+                }),
+            ).rejects.toMatchObject({
+                code: 'invalid_input',
+                message: 'limit must be an integer from 1 to 20',
+            });
+        });
+
         it('search_transfer_candidates rejects invalid input before querying', async () => {
             await expect(
                 scope().execute('search_transfer_candidates', {

@@ -274,7 +274,7 @@ function buildExclusion(
   };
 }
 
-const STANDING_LIMITATIONS: readonly SearchLimitation[] = [
+export const STANDING_LIMITATIONS: readonly SearchLimitation[] = [
   {
     code: 'observed_performance_only',
     message:

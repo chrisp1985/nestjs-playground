@@ -47,12 +47,14 @@ export class PlayerStatisticsTool implements AgentTool {
             'Aggregated match statistics for ONE known football player over a ' +
             'season, from locally ingested matches only: appearances, starts, ' +
             'minutes, and totals, per-90 values and averages of every catalogued ' +
-            'metric, each with its data coverage. Use it to examine a specific ' +
-            'player in depth (e.g. a candidate returned by ' +
-            `${FOOTBALL_TOOL_NAMES.transferCandidateSearch} or a squad member from ` +
-            `${FOOTBALL_TOOL_NAMES.squadAnalysis}); use ` +
-            `${FOOTBALL_TOOL_NAMES.transferCandidateSearch} to find or compare ` +
-            'players. Optional leagueId restricts to one league; optional clubId ' +
+            'metric, each with its data coverage. This is the DETAILED evidence ' +
+            'tool: the search and squad tools return compact summaries only, ' +
+            'so call it for each shortlisted candidate or squad member whose ' +
+            'evidence you need (metrics beyond the summary, totals as well as ' +
+            'per-90s, coverage, clubs) before drawing conclusions about them. ' +
+            `Use ${FOOTBALL_TOOL_NAMES.transferCandidateSearch} to find or ` +
+            'compare players, rather than calling this for many players. ' +
+            'Optional leagueId restricts to one league; optional clubId ' +
             'to matches in which the player represented that club. ' +
             `${OBSERVED_CLUB_EXPLANATION} ${PLAYER_METRIC_GLOSSARY} ` +
             'Holds no age, contract, value, injury or availability data. ' +

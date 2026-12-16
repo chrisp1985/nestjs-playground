@@ -196,7 +196,7 @@ function findPartialMetrics(
   );
 }
 
-const STANDING_LIMITATIONS: readonly TeamTacticalLimitation[] = [
+export const STANDING_LIMITATIONS: readonly TeamTacticalLimitation[] = [
   {
     code: 'ingested_matches_not_full_season',
     message:

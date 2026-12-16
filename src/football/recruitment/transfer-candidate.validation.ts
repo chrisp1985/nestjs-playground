@@ -209,7 +209,7 @@ function optionalIdList(value: unknown, issues: string[]): string[] | null {
   return ids.includes(null) ? null : [...new Set(ids as string[])];
 }
 
-function optionalPositions(
+export function optionalPositions(
   value: unknown,
   issues: string[],
 ): ObservedPosition[] | null {
@@ -393,7 +393,7 @@ function sortOption(
 
 // --- Primitives --------------------------------------------------------------
 
-function plainObject<K extends string>(
+export function plainObject<K extends string>(
   value: unknown,
   field: string,
   allowed: readonly K[],
@@ -422,7 +422,7 @@ function plainObject<K extends string>(
   return value as Partial<Record<K, unknown>>;
 }
 
-function optionalArray(
+export function optionalArray(
   value: unknown,
   field: string,
   max: number,
@@ -445,7 +445,7 @@ function optionalArray(
   return value;
 }
 
-function requiredId(
+export function requiredId(
   value: unknown,
   field: string,
   issues: string[],
@@ -487,7 +487,7 @@ function metric(
   return definition;
 }
 
-function oneOf<T extends string>(
+export function oneOf<T extends string>(
   value: unknown,
   field: string,
   allowed: readonly T[],
@@ -523,7 +523,7 @@ function finiteNumber(
   return value;
 }
 
-function boundedInteger(
+export function boundedInteger(
   value: unknown,
   field: string,
   min: number,

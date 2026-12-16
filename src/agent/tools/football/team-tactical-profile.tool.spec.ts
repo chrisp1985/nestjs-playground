@@ -98,7 +98,7 @@ describe('TeamTacticalProfileTool', () => {
         });
     });
 
-    it('returns compact metrics, keeping methods, coverage and limitations', async () => {
+    it('returns compact metrics, keeping values, coverage and limitations', async () => {
         const result = await tool.execute({ clubId: 'c_1', season: SEASON });
 
         expect(JSON.parse(JSON.stringify(result))).toEqual(result);
@@ -112,19 +112,19 @@ describe('TeamTacticalProfileTool', () => {
             wins: 3,
             goalsScoredPerMatch: 2,
         });
+        // The method is stated once per metric in the description, not in
+        // every result; the shape still identifies it.
         expect(result.metrics.passing.passes).toEqual({
-            method: 'sum',
             total: 1001,
             perMatch: 500.5,
         });
         expect(result.metrics.territory.possessionPct).toEqual({
-            method: 'mean_of_match_values',
             value: 54.333,
         });
         expect(result.metrics.defending.ppda).toMatchObject({
-            method: 'pooled_ratio',
             meanOfMatchValues: { matchesWithData: 2 },
         });
+        expect(JSON.stringify(result.metrics)).not.toContain('method');
         // Provider field paths are not exposed.
         expect(JSON.stringify(result.metrics)).not.toContain('source');
         // Per-metric coverage is recoverable from partialMetrics.
@@ -139,16 +139,34 @@ describe('TeamTacticalProfileTool', () => {
                 },
             ],
         });
-        expect(result.aggregationMethods.mean_of_match_values).toMatch(
-            /not a season-level ratio/,
+        expect(result).not.toHaveProperty('aggregationMethods');
+        expect(result).not.toHaveProperty('format');
+        expect(result.standingLimitations).toEqual([
+            'ingested_matches_not_full_season',
+            'no_tactical_labels',
+            'provider_metric_definitions',
+            'match_level_averages_not_season_ratios',
+        ]);
+        expect(result.limitations.map((l) => l.code)).toEqual([
+            'matches_without_advanced_statistics',
+            'partial_metric_coverage',
+        ]);
+        // The partial coverage message points at coverage.partialMetrics
+        // instead of repeating it.
+        expect(result.limitations[1].message).toContain(
+            'coverage.partialMetrics',
         );
-        expect(result.limitations.map((l) => l.code)).toEqual(
-            expect.arrayContaining([
-                'no_tactical_labels',
-                'matches_without_advanced_statistics',
-                'partial_metric_coverage',
-            ]),
+    });
+
+    it('describes every metric\'s method and every aggregation method once', () => {
+        const { description } = tool.definition;
+
+        expect(description).toContain('possessionPct (mean_of_match_values)');
+        expect(description).toContain('passes (sum)');
+        expect(description).toMatch(
+            /mean_of_match_values: .*not a season-level ratio/,
         );
+        expect(description).toMatch(/pooled_ratio: /);
     });
 
     it('reports an unknown club as not_found', async () => {
