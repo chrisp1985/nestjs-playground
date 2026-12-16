@@ -6,6 +6,8 @@ import { FootballRepository } from './persistence/football.repository.js';
 import { PitchApiClient } from './providers/pitch-api.client.js';
 import { PlayerAggregationRepository } from './statistics/player-aggregation.repository.js';
 import { PlayerStatisticsService } from './statistics/player-statistics.service.js';
+import { SquadAnalysisRepository } from './squad/squad-analysis.repository.js';
+import { SquadAnalysisService } from './squad/squad-analysis.service.js';
 
 @Module({
     imports: [ConfigModule],
@@ -16,6 +18,8 @@ import { PlayerStatisticsService } from './statistics/player-statistics.service.
         FootballIngestionService,
         PlayerAggregationRepository,
         PlayerStatisticsService,
+        SquadAnalysisRepository,
+        SquadAnalysisService,
     ],
     exports: [
         PitchApiClient,
@@ -24,6 +28,8 @@ import { PlayerStatisticsService } from './statistics/player-statistics.service.
         FootballIngestionService,
         PlayerAggregationRepository,
         PlayerStatisticsService,
+        SquadAnalysisRepository,
+        SquadAnalysisService,
     ],
 })
 export class FootballModule {}

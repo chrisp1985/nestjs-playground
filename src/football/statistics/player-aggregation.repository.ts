@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, type EntityManager } from 'typeorm';
 import type { FootballPlayer } from '../football-data.types.js';
 import {
   buildPlayerAggregateQuery,
@@ -42,28 +42,41 @@ export class PlayerAggregationRepository {
   /**
    * Both queries run in one REPEATABLE READ transaction, so the totals and
    * the club breakdown come from the same snapshot even while a match is
-   * being re-imported.
+   * being re-imported. Pass `manager` to run them inside a transaction the
+   * caller already holds instead, sharing its snapshot.
    */
   async aggregate(
     scope: PlayerAggregationScope,
+    manager?: EntityManager,
   ): Promise<PlayerAggregationResult> {
-    const aggregateQuery = buildPlayerAggregateQuery(scope);
-    const clubQuery = buildPlayerClubQuery(scope);
+    if (manager) {
+      return runAggregation(manager, scope);
+    }
 
-    return this.dataSource.transaction('REPEATABLE READ', async (manager) => {
-      const aggregateRows: Record<string, unknown>[] = await manager.query(
-        aggregateQuery.sql,
-        aggregateQuery.parameters,
-      );
-      const clubRows: Record<string, unknown>[] = await manager.query(
-        clubQuery.sql,
-        clubQuery.parameters,
-      );
-
-      return {
-        aggregates: aggregateRows.map(decodePlayerAggregateRow),
-        clubs: clubRows.map(decodePlayerClubRow),
-      };
-    });
+    return this.dataSource.transaction('REPEATABLE READ', (transaction) =>
+      runAggregation(transaction, scope),
+    );
   }
+}
+
+async function runAggregation(
+  manager: EntityManager,
+  scope: PlayerAggregationScope,
+): Promise<PlayerAggregationResult> {
+  const aggregateQuery = buildPlayerAggregateQuery(scope);
+  const clubQuery = buildPlayerClubQuery(scope);
+
+  const aggregateRows: Record<string, unknown>[] = await manager.query(
+    aggregateQuery.sql,
+    aggregateQuery.parameters,
+  );
+  const clubRows: Record<string, unknown>[] = await manager.query(
+    clubQuery.sql,
+    clubQuery.parameters,
+  );
+
+  return {
+    aggregates: aggregateRows.map(decodePlayerAggregateRow),
+    clubs: clubRows.map(decodePlayerClubRow),
+  };
 }

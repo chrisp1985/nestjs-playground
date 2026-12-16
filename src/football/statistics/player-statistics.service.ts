@@ -54,12 +54,13 @@ export class PlayerStatisticsService {
       clubs: clubs
         .filter((club) => club.playerId === playerId)
         .map(({ playerId: _playerId, ...club }) => club),
-      ...toStatistics(aggregate),
+      ...toPlayerStatisticsSections(aggregate),
     };
   }
 }
 
-function toStatistics(
+/** Groups an aggregate into the appearance, core and advanced sections. */
+export function toPlayerStatisticsSections(
   aggregate: PlayerAggregate,
 ): Pick<PlayerStatistics, 'appearances' | 'core' | 'advanced'> {
   const { additive, averages, weightedAverages } = aggregate;
