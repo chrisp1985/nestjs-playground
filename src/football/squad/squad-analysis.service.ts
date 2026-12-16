@@ -5,35 +5,35 @@ import {
 } from '../statistics/player-aggregation.query.js';
 import { toPlayerStatisticsSections } from '../statistics/player-statistics.service.js';
 import {
-  classifyStartingPosition,
+  classifySlots,
+  countFormations,
+  countPositionIds,
+  groupBy,
+  latest,
+  share,
+  summarisePlayerPositions,
+  type ClassifiedSlot,
+} from './position-frequencies.js';
+import {
   OBSERVED_POSITIONS,
   POSITION_LABELS,
   POSITION_MAPPING_DESCRIPTION,
-  positionOrder,
   UNKNOWN_POSITION,
   type ObservedPositionOrUnknown,
-  type PositionClassification,
 } from './position-mapping.js';
 import type {
   ClubMatchSummary,
-  FormationCount,
   ObservedSquadPlayer,
   PlayerObservedPositions,
-  PlayerPositionFrequency,
   PositionAnalysis,
   PositionalAnalysis,
-  PositionIdCount,
-  Share,
   SquadAnalysis,
   SquadAnalysisQuery,
   SquadAnalysisScope,
   SquadDataCoverage,
   SquadLimitation,
 } from './squad-analysis.dto.js';
-import type {
-  SquadMemberRow,
-  StartingSlotRow,
-} from './squad-analysis.query.js';
+import type { SquadMemberRow } from './squad-analysis.query.js';
 import {
   SquadAnalysisRepository,
   type SquadEvidence,
@@ -67,18 +67,13 @@ export class SquadAnalysisService {
   }
 }
 
-type ClassifiedSlot = StartingSlotRow & PositionClassification;
-
 /** Assembles the analysis from the loaded evidence. Pure. */
 export function buildSquadAnalysis(
   scope: SquadAnalysisScope,
   evidence: SquadEvidence,
 ): SquadAnalysis {
   const clubMatches = evidence.matches.length;
-  const slots: ClassifiedSlot[] = evidence.startingSlots.map((slot) => ({
-    ...slot,
-    ...classifyStartingPosition(slot.positionId),
-  }));
+  const slots = classifySlots(evidence.startingSlots);
   const members = new Map(
     evidence.members.map((member) => [member.playerId, member]),
   );
@@ -177,19 +172,7 @@ function buildPlayerPositions(
   slots: ClassifiedSlot[],
   clubMatches: number,
 ): PlayerObservedPositions {
-  const lineupStarts = slots.length;
-  const frequencies = [...groupBy(slots, (slot) => slot.position)].map(
-    ([position, positionSlots]) =>
-      buildPositionFrequency(position, positionSlots, lineupStarts),
-  );
-  const known = frequencies
-    .filter((frequency) => frequency.position !== UNKNOWN_POSITION)
-    .sort(
-      (a, b) =>
-        b.starts - a.starts ||
-        b.mostRecentStartAt.getTime() - a.mostRecentStartAt.getTime() ||
-        positionOrder(a.position) - positionOrder(b.position),
-    );
+  const { lineupStarts, ...positions } = summarisePlayerPositions(slots);
 
   return {
     lineupStarts,
@@ -197,28 +180,7 @@ function buildPlayerPositions(
       new Set(slots.map((slot) => slot.matchId)).size,
       clubMatches,
     ),
-    primary: known[0] ?? null,
-    primaryTied: known.length > 1 && known[0].starts === known[1].starts,
-    secondary: known.slice(1),
-    unknown:
-      frequencies.find(
-        (frequency) => frequency.position === UNKNOWN_POSITION,
-      ) ?? null,
-  };
-}
-
-function buildPositionFrequency(
-  position: ObservedPositionOrUnknown,
-  slots: ClassifiedSlot[],
-  lineupStarts: number,
-): PlayerPositionFrequency {
-  return {
-    position,
-    starts: slots.length,
-    shareOfStarts: share(slots.length, lineupStarts),
-    positionIds: countPositionIds(slots),
-    formations: countFormations(slots.map((slot) => slot.formation)),
-    mostRecentStartAt: latest(slots),
+    ...positions,
   };
 }
 
@@ -439,54 +401,8 @@ function buildLimitations(coverage: SquadDataCoverage): SquadLimitation[] {
 
 // --- Helpers -----------------------------------------------------------------
 
-export function share(count: number, of: number): Share {
-  return {
-    count,
-    of,
-    percentage: of === 0 ? null : Math.round((count / of) * 1000) / 10,
-  };
-}
-
-function groupBy<T, K>(items: readonly T[], key: (item: T) => K): Map<K, T[]> {
-  const groups = new Map<K, T[]>();
-
-  for (const item of items) {
-    const group = groups.get(key(item));
-
-    if (group) {
-      group.push(item);
-    } else {
-      groups.set(key(item), [item]);
-    }
-  }
-
-  return groups;
-}
-
-function latest(slots: readonly { kickoffAt: Date }[]): Date {
-  return new Date(Math.max(...slots.map((slot) => slot.kickoffAt.getTime())));
-}
-
-function countPositionIds(slots: readonly ClassifiedSlot[]): PositionIdCount[] {
-  return [...groupBy(slots, (slot) => slot.positionId)]
-    .map(([positionId, group]) => ({ positionId, starts: group.length }))
-    .sort(
-      (a, b) =>
-        b.starts - a.starts ||
-        (a.positionId ?? Infinity) - (b.positionId ?? Infinity),
-    );
-}
-
-function countFormations(formations: (string | null)[]): FormationCount[] {
-  return [...groupBy(formations, (formation) => formation)]
-    .map(([formation, group]) => ({ formation, matches: group.length }))
-    .sort(
-      (a, b) =>
-        b.matches - a.matches ||
-        (a.formation === null ? 1 : 0) - (b.formation === null ? 1 : 0) ||
-        (a.formation ?? '').localeCompare(b.formation ?? ''),
-    );
-}
+/** Re-exported for existing importers; defined in position-frequencies. */
+export { share };
 
 function normaliseQuery(query: SquadAnalysisQuery): {
   clubId: string;

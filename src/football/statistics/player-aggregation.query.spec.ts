@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   APPEARANCE_PREDICATE,
+  appearanceSource,
+  SqlParameters,
   buildPlayerAggregateQuery,
   buildPlayerClubQuery,
   decodePlayerAggregateRow,
@@ -142,6 +144,50 @@ describe('player aggregation query', () => {
 
       expect(aliases.length).toBeGreaterThan(0);
       expect(aliases.filter((alias) => alias.length > 63)).toEqual([]);
+    });
+  });
+
+  describe('multi-league scope', () => {
+    it('binds a league list as one array parameter', () => {
+      const query = buildPlayerClubQuery({
+        season: '2026/2027',
+        leagueIds: ['l_1', 'l_2'],
+        clubId: null,
+        playerIds: ['p_1'],
+      });
+
+      expect(query.parameters).toEqual(['2026/2027', ['l_1', 'l_2'], ['p_1']]);
+      expect(query.sql).toContain('m.league_id = ANY($2::text[])');
+    });
+
+    it('omits the league filter for a null league list', () => {
+      const parameters = new SqlParameters();
+      const source = appearanceSource(
+        { season: 's', leagueIds: null, clubId: null, playerIds: null },
+        parameters,
+      );
+
+      expect(source).not.toContain('league_id');
+      expect(source).toContain(APPEARANCE_PREDICATE);
+      expect(parameters.values).toEqual(['s']);
+    });
+
+    it('shares one parameter list between fragments', () => {
+      const parameters = new SqlParameters();
+
+      appearanceSource(
+        { season: 'a', leagueId: null, clubId: null, playerIds: null },
+        parameters,
+      );
+      const second = appearanceSource(
+        { season: 'b', leagueIds: ['l'], clubId: 'c', playerIds: null },
+        parameters,
+      );
+
+      expect(second).toContain('m.season = $2::text');
+      expect(second).toContain('m.league_id = ANY($3::text[])');
+      expect(second).toContain('s.club_id = $4::text');
+      expect(parameters.values).toEqual(['a', 'b', ['l'], 'c']);
     });
   });
 

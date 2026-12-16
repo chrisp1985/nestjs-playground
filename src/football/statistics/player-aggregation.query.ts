@@ -35,9 +35,42 @@ export interface PlayerAggregationScope {
   playerIds: readonly string[] | null;
 }
 
+/**
+ * Like PlayerAggregationScope, but over any number of leagues. Used by
+ * searches that span several competitions (transfer candidate search).
+ */
+export interface MultiLeagueAggregationScope {
+  season: string;
+  /** Null: every league. An empty list matches nothing. */
+  leagueIds: readonly string[] | null;
+  clubId: string | null;
+  playerIds: readonly string[] | null;
+}
+
+export type AppearanceScope =
+  PlayerAggregationScope | MultiLeagueAggregationScope;
+
 export interface SqlQuery {
   sql: string;
   parameters: unknown[];
+}
+
+/** The only casts a bound parameter may carry. */
+export type SqlParameterType =
+  'text' | 'text[]' | 'int' | 'int[]' | 'double precision' | 'timestamptz';
+
+/**
+ * Collects bound parameters for one statement, so independently built SQL
+ * fragments can share a single, consistently numbered parameter list.
+ */
+export class SqlParameters {
+  readonly values: unknown[] = [];
+
+  bind(value: unknown, type: SqlParameterType): string {
+    this.values.push(value);
+
+    return `$${this.values.length}::${type}`;
+  }
 }
 
 /**
@@ -81,7 +114,24 @@ export interface PlayerClubAggregate {
 export function buildPlayerAggregateQuery(
   scope: PlayerAggregationScope,
 ): SqlQuery {
-  const { cte, parameters } = scopedAppearancesCte(scope);
+  const parameters = new SqlParameters();
+  const cte = appearancesCte(scope, parameters);
+
+  return {
+    sql: `WITH ${cte}
+${playerAggregateSelect()}
+ORDER BY a.player_id`,
+    parameters: parameters.values,
+  };
+}
+
+/**
+ * The SELECT that aggregates the `appearances` CTE into one row per player,
+ * without ordering. Its columns are decoded by decodePlayerAggregateRow;
+ * other queries may embed it as a CTE and filter or sort on its columns
+ * (see aggregateAlias).
+ */
+export function playerAggregateSelect(): string {
   const columns = [
     `a.player_id AS "playerId"`,
     `COUNT(*)::int AS "appearances"`,
@@ -100,23 +150,19 @@ export function buildPlayerAggregateQuery(
     ),
   ];
 
-  return {
-    sql: `${cte}
-SELECT
+  return `SELECT
     ${columns.join(',\n    ')}
 FROM appearances a
-GROUP BY a.player_id
-ORDER BY a.player_id`,
-    parameters,
-  };
+GROUP BY a.player_id`;
 }
 
 /** One row per player and club they appeared for, earliest club first. */
-export function buildPlayerClubQuery(scope: PlayerAggregationScope): SqlQuery {
-  const { cte, parameters } = scopedAppearancesCte(scope);
+export function buildPlayerClubQuery(scope: AppearanceScope): SqlQuery {
+  const parameters = new SqlParameters();
+  const cte = appearancesCte(scope, parameters);
 
   return {
-    sql: `${cte}
+    sql: `WITH ${cte}
 SELECT
     a.player_id AS "playerId",
     a.club_id AS "clubId",
@@ -129,7 +175,7 @@ FROM appearances a
 JOIN football_clubs c ON c.club_id = a.club_id
 GROUP BY a.player_id, a.club_id, c.name, c.image_url
 ORDER BY a.player_id, MIN(a.kickoff_at), a.club_id`,
-    parameters,
+    parameters: parameters.values,
   };
 }
 
@@ -214,38 +260,57 @@ export function emptyPlayerAggregate(playerId: string): PlayerAggregate {
 // --- SQL fragments -----------------------------------------------------------
 
 /**
- * `appearances`: one row per (match, player) appearance in scope, with every
- * catalogued metric extracted into its own column (named after the metric
- * key, or `<key>:value` / `<key>:weight` for weighted averages).
+ * The FROM and WHERE clauses selecting a scope's appearances: one row per
+ * (match, player) with player statistics, aliased `s` (football_player_stats),
+ * `m` (football_matches) and `l` (football_lineups, possibly absent). Shared
+ * by every query that needs "the player's appearances", so they all agree on
+ * what an appearance is.
  */
-function scopedAppearancesCte(scope: PlayerAggregationScope): {
-  cte: string;
-  parameters: unknown[];
-} {
-  const parameters: unknown[] = [];
-  const bind = (value: unknown, type: string) => {
-    parameters.push(value);
-    return `$${parameters.length}::${type}`;
-  };
+export function appearanceSource(
+  scope: AppearanceScope,
+  parameters: SqlParameters,
+): string {
+  const conditions = [`m.season = ${parameters.bind(scope.season, 'text')}`];
 
-  const conditions = [`m.season = ${bind(scope.season, 'text')}`];
-
-  if (scope.leagueId !== null) {
-    conditions.push(`m.league_id = ${bind(scope.leagueId, 'text')}`);
+  if ('leagueIds' in scope) {
+    if (scope.leagueIds !== null) {
+      conditions.push(
+        `m.league_id = ANY(${parameters.bind([...scope.leagueIds], 'text[]')})`,
+      );
+    }
+  } else if (scope.leagueId !== null) {
+    conditions.push(`m.league_id = ${parameters.bind(scope.leagueId, 'text')}`);
   }
 
   if (scope.clubId !== null) {
-    conditions.push(`s.club_id = ${bind(scope.clubId, 'text')}`);
+    conditions.push(`s.club_id = ${parameters.bind(scope.clubId, 'text')}`);
   }
 
   if (scope.playerIds !== null) {
     conditions.push(
-      `s.player_id = ANY(${bind([...scope.playerIds], 'text[]')})`,
+      `s.player_id = ANY(${parameters.bind([...scope.playerIds], 'text[]')})`,
     );
   }
 
   conditions.push(APPEARANCE_PREDICATE);
 
+  return `FROM football_player_stats s
+    JOIN football_matches m ON m.match_id = s.match_id
+    LEFT JOIN football_lineups l
+        ON l.match_id = s.match_id AND l.player_id = s.player_id
+    WHERE ${conditions.join('\n        AND ')}`;
+}
+
+/**
+ * `appearances AS (...)`, without the WITH keyword: one row per (match,
+ * player) appearance in scope, with every catalogued metric extracted into
+ * its own column (named after the metric key, or `<key>:value` /
+ * `<key>:weight` for weighted averages).
+ */
+export function appearancesCte(
+  scope: AppearanceScope,
+  parameters: SqlParameters,
+): string {
   const metricColumns = [
     ...entries(ADDITIVE_METRICS).map(
       ([key, source]) => `${extract(source)} AS ${quote(key)}`,
@@ -259,23 +324,20 @@ function scopedAppearancesCte(scope: PlayerAggregationScope): {
     ]),
   ];
 
-  const cte = `WITH appearances AS (
+  return `appearances AS (
     SELECT
+        s.match_id,
         s.player_id,
         s.club_id,
+        m.league_id,
         m.kickoff_at,
         l.is_starter,
+        l.position_id,
         s.minutes_played,
         s.advanced_minutes_played,
         ${metricColumns.join(',\n        ')}
-    FROM football_player_stats s
-    JOIN football_matches m ON m.match_id = s.match_id
-    LEFT JOIN football_lineups l
-        ON l.match_id = s.match_id AND l.player_id = s.player_id
-    WHERE ${conditions.join('\n        AND ')}
+    ${appearanceSource(scope, parameters)}
 )`;
-
-  return { cte, parameters };
 }
 
 /**
@@ -294,7 +356,11 @@ function extract(source: MetricSource): string {
             THEN (${path})::text::double precision END`;
 }
 
-function minutesTotalColumns(column: MinutesBasis, alias: string): string[] {
+/** `<alias>:total` and `<alias>:matches` over the `appearances` CTE `a`. */
+export function minutesTotalColumns(
+  column: MinutesBasis,
+  alias: string,
+): string[] {
   return [
     `SUM(a.${column})::int AS ${quote(`${alias}:total`)}`,
     `COUNT(a.${column})::int AS ${quote(`${alias}:matches`)}`,
@@ -377,7 +443,7 @@ function decodeCoverage(row: Row, key: string, minutesBasis: MinutesBasis) {
   };
 }
 
-function decodeMinutesTotal(row: Row, alias: string): MinutesTotal {
+export function decodeMinutesTotal(row: Row, alias: string): MinutesTotal {
   return {
     total: nullableNumber(row[`${alias}:total`]),
     matchesWithData: int(row[`${alias}:matches`]),
@@ -417,7 +483,20 @@ function identifier(name: string): string {
   return name;
 }
 
-function quote(alias: string): string {
+/**
+ * The column alias under which playerAggregateSelect returns one part of an
+ * aggregated value: `total`, `per90`, `value`, `weight`, or the coverage
+ * counts `matches`, `eligible` and `minutes`.
+ */
+export type AggregatePart =
+  'total' | 'per90' | 'value' | 'weight' | 'matches' | 'eligible' | 'minutes';
+
+export function aggregateAlias(key: string, part: AggregatePart): string {
+  return `${key}:${part}`;
+}
+
+/** Quotes a catalogue alias; rejects anything that is not a plain name. */
+export function quote(alias: string): string {
   if (!/^[A-Za-z][A-Za-z0-9_:]*$/.test(alias)) {
     throw new Error(`Unsafe SQL alias "${alias}"`);
   }
