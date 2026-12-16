@@ -4,6 +4,8 @@ import { FootballIngestionService } from './ingestion/football-ingestion.service
 import { FootballDataMapper } from './mapping/football-data.mapper.js';
 import { FootballRepository } from './persistence/football.repository.js';
 import { PitchApiClient } from './providers/pitch-api.client.js';
+import { PlayerAggregationRepository } from './statistics/player-aggregation.repository.js';
+import { PlayerStatisticsService } from './statistics/player-statistics.service.js';
 
 @Module({
     imports: [ConfigModule],
@@ -12,12 +14,16 @@ import { PitchApiClient } from './providers/pitch-api.client.js';
         FootballDataMapper,
         FootballRepository,
         FootballIngestionService,
+        PlayerAggregationRepository,
+        PlayerStatisticsService,
     ],
     exports: [
         PitchApiClient,
         FootballDataMapper,
         FootballRepository,
         FootballIngestionService,
+        PlayerAggregationRepository,
+        PlayerStatisticsService,
     ],
 })
 export class FootballModule {}
