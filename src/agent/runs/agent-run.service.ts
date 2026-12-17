@@ -5,8 +5,7 @@ import { AgentRun } from './agent-run.entity.js';
 import { MoreThan, Repository } from 'typeorm';
 import { AgentRunEvent } from './agent-run-event.entity.js';
 import type { AgentEvent } from '../types/agent-event.type.js';
-
-const PROCESSING_LEASE_MS = 4 * 60 * 1000;
+import { AGENT_RUN_PROCESSING_LEASE_MS } from './agent-run.lease.js';
 
 @Injectable()
 export class AgentRunService {
@@ -44,7 +43,7 @@ export class AgentRunService {
         const processingToken = randomUUID();
 
         const processingExpiresAt = new Date(
-            Date.now() + PROCESSING_LEASE_MS,
+            Date.now() + AGENT_RUN_PROCESSING_LEASE_MS,
         );
 
         const result = await this.repository

@@ -15,6 +15,7 @@ import type {
 
 import type { AgentTool } from './types/agent-tool.type.js';
 import { AgentToolError } from './types/agent-tool-error.js';
+import { PrivateToolEvidence } from './types/private-tool-evidence.js';
 import type { AgentRunOptions } from './types/agent-run.type.js';
 import type { AgentEvent } from './types/agent-event.type.js';
 
@@ -219,7 +220,8 @@ describe('AgentOrchestrationService', () => {
 
         expect(complete).toHaveBeenCalledTimes(3);
 
-        expect(result.successfulTools).toEqual([
+        // Strict: tools without evidence get no evidence key at all.
+        expect(result.successfulTools).toStrictEqual([
             {
                 toolCallId: 'toolu_player',
                 toolName: 'get_academy_player',
@@ -453,7 +455,29 @@ describe('AgentOrchestrationService', () => {
         );
 
         expect(result.successfulTools).toEqual([]);
-    });    
+        expect(result.failedTools).toEqual([
+            {
+                toolCallId: 'toolu_policy',
+                toolName: 'search_academy_policies',
+                input: { query: 'Promotion requirements' },
+                code: 'internal',
+            },
+        ]);
+    });
+
+    it('passes a per-call timeout to the LLM only when one is set', async () => {
+        const { service, complete } = setup();
+
+        complete.mockResolvedValue(textResponse('Done'));
+
+        await service.run(defaultOptions);
+        await service.run({ ...defaultOptions, llmCallTimeoutMs: 60_000 });
+
+        expect(complete.mock.calls[0][0]).not.toHaveProperty('timeoutMs');
+        expect(complete.mock.calls[1][0]).toMatchObject({
+            timeoutMs: 60_000,
+        });
+    });
 
     it('terminates execution when the deadline is exceeded', async () => {
         const { service, complete } = setup();
@@ -480,6 +504,63 @@ describe('AgentOrchestrationService', () => {
         expect(complete).toHaveBeenCalledTimes(1);
     });
     
+    it('stops waiting for a tool call at the deadline', async () => {
+        const { service, complete, playerTool } = setup();
+        const events: string[] = [];
+
+        complete.mockResolvedValueOnce(
+            toolResponse(
+                'toolu_player',
+                'get_academy_player',
+                { playerId: 'ACA-001' },
+            ),
+        );
+        // A query that never returns, as a stuck database would.
+        playerTool.execute.mockReturnValue(new Promise(() => {}));
+
+        const startedAt = performance.now();
+
+        await expect(
+            service.run(
+                { ...defaultOptions, timeoutMs: 50 },
+                (event) => {
+                    events.push(event.type);
+                },
+            ),
+        ).rejects.toThrow('Agent execution timed out');
+
+        expect(performance.now() - startedAt).toBeLessThan(1_000);
+        expect(complete).toHaveBeenCalledTimes(1);
+        expect(events.at(-1)).toBe('agent_failed');
+        expect(events).not.toContain('tool_failed');
+    });
+
+    it('does not report a tool failure that ends after the deadline', async () => {
+        const { service, complete, playerTool } = setup();
+
+        complete.mockResolvedValueOnce(
+            toolResponse(
+                'toolu_player',
+                'get_academy_player',
+                { playerId: 'ACA-001' },
+            ),
+        );
+        playerTool.execute.mockImplementation(
+            () =>
+                new Promise((_resolve, reject) => {
+                    setTimeout(() => reject(new Error('late')), 100);
+                }),
+        );
+
+        await expect(
+            service.run({ ...defaultOptions, timeoutMs: 20 }),
+        ).rejects.toThrow('Agent execution timed out');
+
+        // The late rejection is handled, not left unhandled.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(complete).toHaveBeenCalledTimes(1);
+    });
+
     it('emits execution events in the correct order', async () => {
         const {
             service,
@@ -634,6 +715,113 @@ describe('AgentOrchestrationService', () => {
 
             expect(complete).not.toHaveBeenCalled();
             expect(onEvent).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('private evidence', () => {
+        function setupEvidenceTool() {
+            const complete = vi.fn<AgentLlmService['complete']>();
+            const executeWithEvidence = vi.fn<
+                NonNullable<AgentTool['executeWithEvidence']>
+            >();
+            const tool: AgentTool = {
+                definition: {
+                    name: 'evidence_tool',
+                    input_schema: { type: 'object' },
+                },
+                execute: async (input) =>
+                    (await executeWithEvidence(input)).result,
+                executeWithEvidence,
+            };
+            const service = new AgentOrchestrationService(
+                { complete },
+                new AgentToolRegistry([tool]),
+            );
+
+            complete
+                .mockResolvedValueOnce(
+                    toolResponse('toolu_1', 'evidence_tool', { id: 'a' }),
+                )
+                .mockResolvedValueOnce(textResponse('Done'));
+
+            return {
+                complete,
+                executeWithEvidence,
+                run: (onEvent?: (event: AgentEvent) => void) =>
+                    service.run(
+                        { ...defaultOptions, allowedTools: ['evidence_tool'] },
+                        onEvent,
+                    ),
+            };
+        }
+
+        it('is retained with the execution but never sent or emitted', async () => {
+            const { complete, executeWithEvidence, run } = setupEvidenceTool();
+            const original = { secret: 'PRIVATE', value: 0.123456789 };
+
+            executeWithEvidence.mockResolvedValue({
+                result: { value: 0.123 },
+                evidence: new PrivateToolEvidence(original),
+            });
+
+            const events: AgentEvent[] = [];
+            const result = await run((event) => events.push(event));
+            const [execution] = result.successfulTools;
+
+            expect(execution.evidence?.value).toBe(original);
+            expect(execution.result).toEqual({ value: 0.123 });
+            expect(executeWithEvidence).toHaveBeenCalledTimes(1);
+
+            expect(complete.mock.calls[1][0].messages.at(-1)).toEqual({
+                role: 'user',
+                content: [
+                    {
+                        type: 'tool_result',
+                        tool_use_id: 'toolu_1',
+                        content: '{"value":0.123}',
+                    },
+                ],
+            });
+
+            for (const exposed of [complete.mock.calls, events, result]) {
+                expect(JSON.stringify(exposed)).not.toContain('PRIVATE');
+            }
+
+            expect(
+                events.find((event) => event.type === 'tool_completed'),
+            ).toEqual({
+                type: 'tool_completed',
+                timestamp: expect.any(String),
+                toolCallId: 'toolu_1',
+                toolName: 'evidence_tool',
+                durationMs: expect.any(Number),
+            });
+        });
+
+        it('retains the original input even if the tool changes it', async () => {
+            const { executeWithEvidence, run } = setupEvidenceTool();
+
+            executeWithEvidence.mockImplementation(async (input) => {
+                (input as { id: string }).id = 'changed';
+
+                return { result: {} };
+            });
+
+            const result = await run();
+
+            expect(result.successfulTools[0].input).toEqual({ id: 'a' });
+        });
+
+        it('retains nothing for a failed execution', async () => {
+            const { executeWithEvidence, run } = setupEvidenceTool();
+
+            executeWithEvidence.mockResolvedValue({
+                // Not serialisable, so the call fails.
+                result: undefined,
+                evidence: new PrivateToolEvidence('PRIVATE'),
+            });
+
+            expect((await run()).successfulTools).toEqual([]);
         });
     });
 

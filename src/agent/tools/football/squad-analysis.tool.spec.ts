@@ -78,11 +78,10 @@ function evidence(): SquadEvidence {
 
 describe('SquadAnalysisTool', () => {
     const loadEvidence = vi.fn<SquadAnalysisRepository['loadEvidence']>();
-    const tool = new SquadAnalysisTool(
-        new SquadAnalysisService({
-            loadEvidence,
-        } as unknown as SquadAnalysisRepository),
-    );
+    const service = new SquadAnalysisService({
+        loadEvidence,
+    } as unknown as SquadAnalysisRepository);
+    const tool = new SquadAnalysisTool(service);
 
     beforeEach(() => {
         vi.resetAllMocks();
@@ -117,6 +116,20 @@ describe('SquadAnalysisTool', () => {
             season: SEASON,
             leagueId: 'l_1',
         });
+    });
+
+    it('retains the original service result, querying once', async () => {
+        const input = { clubId: 'c_1', season: SEASON };
+        const { result, evidence: retained } =
+            await tool.executeWithEvidence(input);
+        const original = retained!.value;
+
+        expect(loadEvidence).toHaveBeenCalledTimes(1);
+        expect(original).toEqual(await service.analyseSquad(input));
+        // Per-player metrics are in the original only.
+        expect(original.observedSquad[0]).toHaveProperty('core');
+        expect(result.observedSquad[0]).not.toHaveProperty('core');
+        expect(result).toEqual(await tool.execute(input));
     });
 
     it('returns a compact, JSON-serialisable squad with its evidence', async () => {

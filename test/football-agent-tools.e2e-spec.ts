@@ -19,6 +19,8 @@ import {
 import { AgentToolRegistry } from '../src/agent/agent-tool-registry.service.js';
 import type { AgentEvent } from '../src/agent/types/agent-event.type.js';
 import { AgentToolError } from '../src/agent/types/agent-tool-error.js';
+import { TransferAnalysisService } from '../src/football/transfer-analysis/transfer-analysis.service.js';
+import { parseTransferAnalysisResult } from '../src/football/transfer-analysis/transfer-analysis.validation.js';
 
 /*
  * The football agent tools wired through the real AppModule: dependency
@@ -289,6 +291,69 @@ describe('Football agent tools (integration)', () => {
             'llm_call_completed',
             'agent_completed',
         ]);
+    });
+
+    it('resolves and runs the transfer analysis through the real module', async () => {
+        // Never written: an id no ingested club can have.
+        const clubId = 'itest-transfer-unknown-club';
+
+        requests.length = 0;
+        script.push(
+            toolUse('toolu_1', 'get_team_tactical_profile', {
+                clubId,
+                season: '2026/2027',
+            }),
+            text(
+                JSON.stringify({
+                    executiveSummary: 'The club is not in the ingested data.',
+                    tacticalAssessment: {
+                        status: 'insufficient_evidence',
+                        summary: 'No matches of the club are ingested.',
+                        characteristics: [],
+                        limitations: [],
+                    },
+                    squadNeeds: [],
+                    candidates: [],
+                    shortfallReason: 'The club could not be analysed.',
+                    missingEvidence: ['Ingested matches of the club.'],
+                }),
+            ),
+        );
+
+        const events: AgentEvent[] = [];
+        const { result, usage } = await moduleRef
+            .get(TransferAnalysisService)
+            .analyse(
+                { clubId, season: '2026/2027', recommendationCount: 3 },
+                (event) => {
+                    events.push(event);
+                },
+            );
+
+        expect(parseTransferAnalysisResult(result)).toEqual(result);
+        expect(result).toMatchObject({
+            outcome: 'insufficient_evidence',
+            recommendations: [],
+            shortfall: { requested: 3, provided: 0 },
+        });
+        expect(result.limitations).toContainEqual({
+            code: 'target_club_data_incomplete',
+            message: 'The club is not in the ingested data.',
+        });
+        expect(usage).toMatchObject({ llmCalls: 2, toolCalls: 1 });
+        expect(requests[0].tools.map((tool) => tool.name)).toEqual([
+            ...TRANSFER_ASSESSMENT_TOOLS,
+        ]);
+        expect(requests[0]).toMatchObject({
+            maxOutputTokens: 16_000,
+            timeoutMs: 150_000,
+        });
+        expect(events).toContainEqual(
+            expect.objectContaining({
+                type: 'tool_failed',
+                error: expect.stringMatching(/^not_found: /),
+            }),
+        );
     });
 
     it('keeps the academy assessment to its own tools', async () => {

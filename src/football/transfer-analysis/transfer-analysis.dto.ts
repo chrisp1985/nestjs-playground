@@ -367,6 +367,7 @@ export const TRANSFER_ANALYSIS_LIMITATION_CODES = [
   'ambiguous_club_evidence',
   'target_club_data_incomplete',
   'recruitment_data_incomplete',
+  'heuristic_suitability_scores',
 ] as const;
 
 export type TransferAnalysisLimitationCode =

@@ -16,6 +16,7 @@ import { ScoutingModule } from './scouting/scouting.module.js';
 import { AcademyModule } from './academy/academy.module.js';
 import { AgentModule } from './agent/agent.module.js';
 import { AcademyAssessmentModule } from './academy/academy-assessment.module.js';
+import { TransferAnalysisModule } from './football/transfer-analysis/transfer-analysis.module.js';
 import { AgentRunModule } from './agent/runs/agent-run.module.js';
 import {
     AgentExecutionModule,
@@ -40,6 +41,7 @@ import {
     ScoutingModule,
     AcademyAssessmentModule,
     AgentModule,
+    TransferAnalysisModule,
     AgentRunModule,
     AgentExecutionModule,
   ],

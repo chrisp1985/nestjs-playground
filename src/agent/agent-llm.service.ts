@@ -5,6 +5,8 @@ export type AgentLlmRequest = {
     messages: Anthropic.MessageParam[];
     tools: Anthropic.Tool[];
     maxOutputTokens: number;
+    /** Overrides the client's default timeout for this call. */
+    timeoutMs?: number;
 };
 
 export type AgentLlmResponse = Pick<

@@ -7,6 +7,7 @@ import {
 import { AgentToolRegistry } from './agent-tool-registry.service.js';
 import { AgentToolError } from './types/agent-tool-error.js';
 import type { AgentTool } from './types/agent-tool.type.js';
+import { PrivateToolEvidence } from './types/private-tool-evidence.js';
 
 function createTool(name: string) {
     return {
@@ -109,6 +110,55 @@ describe('AgentToolRegistry', () => {
         const registry = new AgentToolRegistry([]);
 
         expect(registry.getDefinitions()).toEqual([]);
+    });
+
+    describe('executeWithEvidence', () => {
+        it('wraps the result of a tool without evidence', async () => {
+            const tool = createTool('plain_tool');
+            tool.execute.mockResolvedValue({ rating: 88 });
+
+            await expect(
+                new AgentToolRegistry([tool]).executeWithEvidence(
+                    'plain_tool',
+                    {},
+                ),
+            ).resolves.toStrictEqual({ result: { rating: 88 } });
+        });
+
+        it('runs a tool with evidence once, not through execute', async () => {
+            const evidence = new PrivateToolEvidence({ rating: 88.123 });
+            const tool = {
+                ...createTool('evidence_tool'),
+                executeWithEvidence: vi.fn(async () => ({
+                    result: { rating: 88 },
+                    evidence,
+                })),
+            };
+            const output = await new AgentToolRegistry([
+                tool,
+            ]).executeWithEvidence('evidence_tool', { id: 1 });
+
+            expect(output.evidence).toBe(evidence);
+            expect(tool.executeWithEvidence).toHaveBeenCalledExactlyOnceWith({
+                id: 1,
+            });
+            expect(tool.execute).not.toHaveBeenCalled();
+        });
+
+        it('applies the allowlist', async () => {
+            const tool = createTool('get_academy_player');
+            const registry = new AgentToolRegistry([
+                tool,
+                createTool('get_squad_analysis'),
+            ]);
+
+            await expect(
+                registry
+                    .scope(['get_squad_analysis'])
+                    .executeWithEvidence('get_academy_player', {}),
+            ).rejects.toMatchObject({ code: 'not_permitted' });
+            expect(tool.execute).not.toHaveBeenCalled();
+        });
     });
 
     describe('scope', () => {

@@ -23,7 +23,11 @@ import {
     TeamTacticalService,
 } from '../../../football/tactics/team-tactical.service.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
-import type { AgentTool } from '../../types/agent-tool.type.js';
+import type {
+    AgentTool,
+    AgentToolOutput,
+} from '../../types/agent-tool.type.js';
+import { PrivateToolEvidence } from '../../types/private-tool-evidence.js';
 import {
     isoDate,
     round,
@@ -158,6 +162,12 @@ export class TeamTacticalProfileTool implements AgentTool {
     };
 
     async execute(input: unknown): Promise<TeamTacticalToolResult> {
+        return (await this.executeWithEvidence(input)).result;
+    }
+
+    async executeWithEvidence(
+        input: unknown,
+    ): Promise<AgentToolOutput<TeamTacticalToolResult, TeamTacticalProfile>> {
         const args = readIdArguments(
             input,
             ['clubId', 'season'],
@@ -183,7 +193,10 @@ export class TeamTacticalProfileTool implements AgentTool {
             );
         }
 
-        return formatTeamTacticalProfile(profile);
+        return {
+            result: formatTeamTacticalProfile(profile),
+            evidence: new PrivateToolEvidence(profile),
+        };
     }
 }
 

@@ -34,7 +34,11 @@ import type {
     WeightedAverageStatistic,
 } from '../../../football/statistics/player-statistics.dto.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
-import type { AgentTool } from '../../types/agent-tool.type.js';
+import type {
+    AgentTool,
+    AgentToolOutput,
+} from '../../types/agent-tool.type.js';
+import { PrivateToolEvidence } from '../../types/private-tool-evidence.js';
 import {
     compactAppearances,
     isoDate,
@@ -328,6 +332,17 @@ export class TransferCandidateSearchTool implements AgentTool {
     async execute(
         input: unknown,
     ): Promise<TransferCandidateSearchToolResult> {
+        return (await this.executeWithEvidence(input)).result;
+    }
+
+    async executeWithEvidence(
+        input: unknown,
+    ): Promise<
+        AgentToolOutput<
+            TransferCandidateSearchToolResult,
+            TransferCandidateSearchResult
+        >
+    > {
         const { request, includeMetrics } = readToolArguments(input);
         let result: TransferCandidateSearchResult;
 
@@ -347,7 +362,10 @@ export class TransferCandidateSearchTool implements AgentTool {
             throw error;
         }
 
-        return formatTransferCandidateSearch(result, includeMetrics);
+        return {
+            result: formatTransferCandidateSearch(result, includeMetrics),
+            evidence: new PrivateToolEvidence(result),
+        };
     }
 }
 

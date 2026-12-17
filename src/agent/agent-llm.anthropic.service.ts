@@ -31,6 +31,9 @@ export class AnthropicAgentLlmService extends AgentLlmService {
             },
             {
                 signal,
+                ...(request.timeoutMs !== undefined && {
+                    timeout: request.timeoutMs,
+                }),
             },
         );
 

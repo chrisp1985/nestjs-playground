@@ -2,13 +2,17 @@ import { Injectable } from '@nestjs/common';
 import type Anthropic from '@anthropic-ai/sdk';
 import { AgentLlmService } from './agent-llm.service.js';
 import { AgentToolRegistry } from './agent-tool-registry.service.js';
-import { toolFailureMessage } from './types/agent-tool-error.js';
+import {
+    AgentToolError,
+    toolFailureMessage,
+} from './types/agent-tool-error.js';
 
 import type {
     AgentRunOptions,
     AgentRunResult,
     AgentRunUsage,
     AgentToolExecution,
+    AgentToolFailure,
 } from './types/agent-run.type.js';
 
 import type {
@@ -57,6 +61,7 @@ export class AgentOrchestrationService {
         };
 
         const successfulTools: AgentToolExecution[] = [];
+        const failedTools: AgentToolFailure[] = [];
 
         const emit = async (
             event: AgentEvent,
@@ -104,6 +109,9 @@ export class AgentOrchestrationService {
                             tools,
                             maxOutputTokens:
                                 options.maxOutputTokensPerCall,
+                            ...(options.llmCallTimeoutMs !== undefined && {
+                                timeoutMs: options.llmCallTimeoutMs,
+                            }),
                         },
                         signal,
                     );
@@ -158,6 +166,7 @@ export class AgentOrchestrationService {
                         response: text,
                         usage,
                         successfulTools,
+                        failedTools,
                     };
                 }
 
@@ -227,11 +236,23 @@ export class AgentOrchestrationService {
                     let content: string;
 
                     try {
-                        const result =
-                            await toolScope.execute(
+                        // A snapshot, so the retained input is the one
+                        // the LLM supplied, whatever the tool does to it.
+                        const input: unknown = structuredClone(
+                            toolCall.input,
+                        );
+
+                        // `evidence` is private: only `result` may be sent
+                        // to the LLM, and neither belongs in an event.
+                        // Tools take no signal: the deadline stops the
+                        // run waiting, though not the tool's own work.
+                        const { result, evidence } = await untilAborted(
+                            toolScope.executeWithEvidence(
                                 toolCall.name,
                                 toolCall.input,
-                            );
+                            ),
+                            signal,
+                        );
 
                         signal.throwIfAborted();
 
@@ -248,8 +269,9 @@ export class AgentOrchestrationService {
                         successfulTools.push({
                             toolCallId: toolCall.id,
                             toolName: toolCall.name,
-                            input: toolCall.input,
+                            input,
                             result: JSON.parse(serialised),
+                            ...(evidence && { evidence }),
                         });
                     } catch (toolError: unknown) {
                         signal.throwIfAborted();
@@ -258,6 +280,16 @@ export class AgentOrchestrationService {
                         // anything else may hold internal details.
                         const error =
                             toolFailureMessage(toolError);
+
+                        failedTools.push({
+                            toolCallId: toolCall.id,
+                            toolName: toolCall.name,
+                            input: structuredClone(toolCall.input),
+                            code:
+                                toolError instanceof AgentToolError
+                                    ? toolError.code
+                                    : 'internal',
+                        });
 
                         await emit({
                             type: 'tool_failed',
@@ -328,4 +360,31 @@ export class AgentOrchestrationService {
             throw error;
         }
     }
+}
+
+/**
+ * Settles as the promise does, or rejects with the signal's reason as soon as
+ * it aborts. A late settlement is ignored, and a late rejection handled.
+ */
+function untilAborted<T>(
+    promise: Promise<T>,
+    signal: AbortSignal,
+): Promise<T> {
+    signal.throwIfAborted();
+
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            },
+            (error: unknown) => {
+                signal.removeEventListener('abort', onAbort);
+                reject(error);
+            },
+        );
+    });
 }

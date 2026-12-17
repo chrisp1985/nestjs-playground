@@ -137,6 +137,21 @@ describe('PlayerStatisticsTool', () => {
         });
     });
 
+    it('retains the unrounded service result, querying once', async () => {
+        const input = { playerId: 'p_1', season: SEASON, leagueId: 'l_1' };
+        const { result, evidence } = await tool.executeWithEvidence(input);
+        const original = evidence!.value;
+
+        expect(aggregateFn).toHaveBeenCalledTimes(1);
+        expect(original).toEqual(await service.getPlayerStatistics(input));
+        expect(original.core.goals.per90).toBe(0.857142857);
+        expect(original.core.expectedGoals.coverage.matchesWithData).toBe(2);
+        expect(original.imageUrl).toBe('https://example.invalid/p_1.png');
+        expect(original.scope.leagueId).toBe('l_1');
+        expect(result).toEqual(await tool.execute(input));
+        expect(result.per90.goals).toBe(0.857);
+    });
+
     it('treats null optional filters as omitted', async () => {
         const result = await tool.execute({
             playerId: 'p_1',

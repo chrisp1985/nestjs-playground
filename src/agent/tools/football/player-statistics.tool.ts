@@ -10,7 +10,11 @@ import {
     PlayerStatisticsService,
 } from '../../../football/statistics/player-statistics.service.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
-import type { AgentTool } from '../../types/agent-tool.type.js';
+import type {
+    AgentTool,
+    AgentToolOutput,
+} from '../../types/agent-tool.type.js';
+import { PrivateToolEvidence } from '../../types/private-tool-evidence.js';
 import {
     compactPlayerMetrics,
     OBSERVED_CLUB_EXPLANATION,
@@ -79,6 +83,12 @@ export class PlayerStatisticsTool implements AgentTool {
     };
 
     async execute(input: unknown): Promise<PlayerStatisticsToolResult> {
+        return (await this.executeWithEvidence(input)).result;
+    }
+
+    async executeWithEvidence(
+        input: unknown,
+    ): Promise<AgentToolOutput<PlayerStatisticsToolResult, PlayerStatistics>> {
         const args = readIdArguments(
             input,
             ['playerId', 'season'],
@@ -105,7 +115,10 @@ export class PlayerStatisticsTool implements AgentTool {
             );
         }
 
-        return formatPlayerStatistics(statistics);
+        return {
+            result: formatPlayerStatistics(statistics),
+            evidence: new PrivateToolEvidence(statistics),
+        };
     }
 }
 

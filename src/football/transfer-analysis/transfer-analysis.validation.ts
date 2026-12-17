@@ -44,6 +44,7 @@ import {
   type SuitabilityComponent,
   type TacticalAssessment,
   type TacticalObservation,
+  type TeamMetricMeasure,
   type TransferAnalysisCoverage,
   type TransferAnalysisCriteria,
   type TransferAnalysisLimitation,
@@ -769,7 +770,7 @@ function squadNeed(
 
 // --- Evidence ----------------------------------------------------------------
 
-const EVIDENCE_KINDS = [
+export const EVIDENCE_KINDS = [
   'team_metric',
   'formation',
   'position_usage',
@@ -790,7 +791,10 @@ const EVIDENCE_FIELDS = {
   player_metric: ['kind', 'playerId', 'statistic'],
 } as const satisfies Record<AnalysisEvidence['kind'], readonly string[]>;
 
-const POSITIONS_OR_UNKNOWN = [...OBSERVED_POSITIONS, UNKNOWN_POSITION] as const;
+export const POSITIONS_OR_UNKNOWN = [
+  ...OBSERVED_POSITIONS,
+  UNKNOWN_POSITION,
+] as const;
 
 /** At least one item: a claim without evidence is not accepted. */
 function evidenceList(
@@ -939,11 +943,12 @@ const TEAM_COVERAGE_FIELDS = [
   'matchesWithoutAdvancedStatistics',
 ] as const;
 
-function teamMetricEvidence(
-  record: Record<(typeof EVIDENCE_FIELDS)['team_metric'][number], unknown>,
+/** Checks a team metric id, and that the measure exists for its method. */
+export function teamMetricReference(
+  record: Record<'metric' | 'measure', unknown>,
   field: string,
   issues: string[],
-): AnalysisEvidence | null {
+): { method: TeamMetricMethod | null; measure: TeamMetricMeasure | null } {
   const method =
     typeof record.metric === 'string' ? teamMetricMethod(record.metric) : null;
 
@@ -966,6 +971,15 @@ function teamMetricEvidence(
     );
   }
 
+  return { method, measure };
+}
+
+function teamMetricEvidence(
+  record: Record<(typeof EVIDENCE_FIELDS)['team_metric'][number], unknown>,
+  field: string,
+  issues: string[],
+): AnalysisEvidence | null {
+  const { method, measure } = teamMetricReference(record, field, issues);
   const value = nullableNumber(record.value, `${field}.value`, issues);
   const coverageRecord = exactObject(
     record.coverage,
@@ -1454,7 +1468,7 @@ function observedPositions(
   return { lineupStarts, primary, secondary };
 }
 
-function recruitmentRole(
+export function recruitmentRole(
   value: unknown,
   field: string,
   issues: string[],
@@ -1904,9 +1918,10 @@ function limitation(
 }
 
 // --- Primitives --------------------------------------------------------------
+// The exported ones are shared with transfer-analysis-draft.validation.ts.
 
 /** A plain object with exactly these fields: none missing, none extra. */
-function exactObject<K extends string>(
+export function exactObject<K extends string>(
   value: unknown,
   field: string,
   fields: readonly K[],
@@ -1932,7 +1947,7 @@ function exactObject<K extends string>(
  * An array of `min` to `max` items, each read by `item`. Null if the array
  * or any item is invalid; every problem is reported.
  */
-function list<T>(
+export function list<T>(
   value: unknown,
   field: string,
   min: number,
@@ -1957,7 +1972,11 @@ function list<T>(
   return items.includes(null) ? null : (items as T[]);
 }
 
-function text(value: unknown, field: string, issues: string[]): string | null {
+export function text(
+  value: unknown,
+  field: string,
+  issues: string[],
+): string | null {
   if (
     typeof value !== 'string' ||
     value.trim().length === 0 ||
@@ -1972,7 +1991,7 @@ function text(value: unknown, field: string, issues: string[]): string | null {
   return value;
 }
 
-function textList(
+export function textList(
   value: unknown,
   field: string,
   min: number,
@@ -2088,7 +2107,7 @@ function isoDate(
   return value;
 }
 
-function unique(
+export function unique(
   values: readonly string[],
   field: string,
   key: string,

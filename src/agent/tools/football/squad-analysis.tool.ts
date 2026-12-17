@@ -20,7 +20,11 @@ import {
     STANDING_LIMITATIONS,
 } from '../../../football/squad/squad-analysis.service.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
-import type { AgentTool } from '../../types/agent-tool.type.js';
+import type {
+    AgentTool,
+    AgentToolOutput,
+} from '../../types/agent-tool.type.js';
+import { PrivateToolEvidence } from '../../types/private-tool-evidence.js';
 import {
     compactAppearances,
     isoDate,
@@ -149,6 +153,12 @@ export class SquadAnalysisTool implements AgentTool {
     };
 
     async execute(input: unknown): Promise<SquadAnalysisToolResult> {
+        return (await this.executeWithEvidence(input)).result;
+    }
+
+    async executeWithEvidence(
+        input: unknown,
+    ): Promise<AgentToolOutput<SquadAnalysisToolResult, SquadAnalysis>> {
         const args = readIdArguments(
             input,
             ['clubId', 'season'],
@@ -174,7 +184,10 @@ export class SquadAnalysisTool implements AgentTool {
             );
         }
 
-        return formatSquadAnalysis(analysis);
+        return {
+            result: formatSquadAnalysis(analysis),
+            evidence: new PrivateToolEvidence(analysis),
+        };
     }
 }
 

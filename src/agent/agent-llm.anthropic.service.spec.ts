@@ -138,6 +138,20 @@ describe('AnthropicAgentLlmService', () => {
         );
     });
 
+    it('overrides the client timeout only when the request sets one', async () => {
+        create.mockResolvedValue({
+            content: [],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 0 },
+        });
+
+        await service.complete(request);
+        await service.complete({ ...request, timeoutMs: 120_000 });
+
+        expect(create.mock.calls[0][1]).not.toHaveProperty('timeout');
+        expect(create.mock.calls[1][1]).toMatchObject({ timeout: 120_000 });
+    });
+
     it('propagates API failures', async () => {
         create.mockRejectedValue(
             new Error('Anthropic unavailable'),

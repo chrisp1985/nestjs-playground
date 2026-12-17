@@ -1,6 +1,9 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { AgentToolError } from './types/agent-tool-error.js';
-import type { AgentTool } from './types/agent-tool.type.js';
+import type {
+    AgentTool,
+    AgentToolOutput,
+} from './types/agent-tool.type.js';
 
 /**
  * The tools one workflow may use: only these are presented to the LLM, and
@@ -9,7 +12,14 @@ import type { AgentTool } from './types/agent-tool.type.js';
 export interface AgentToolScope {
     readonly definitions: Anthropic.Tool[];
 
+    /** The LLM-facing result only. */
     execute(name: string, input: unknown): Promise<unknown>;
+
+    /** The result with any private evidence, for application-side use. */
+    executeWithEvidence(
+        name: string,
+        input: unknown,
+    ): Promise<AgentToolOutput>;
 }
 
 export class AgentToolRegistry {
@@ -44,6 +54,22 @@ export class AgentToolRegistry {
         name: string,
         input: unknown,
     ): Promise<unknown> {
+        return this.getTool(name).execute(input);
+    }
+
+    /** Runs the tool once; tools without evidence return only a result. */
+    async executeWithEvidence(
+        name: string,
+        input: unknown,
+    ): Promise<AgentToolOutput> {
+        const tool = this.getTool(name);
+
+        return tool.executeWithEvidence
+            ? tool.executeWithEvidence(input)
+            : { result: await tool.execute(input) };
+    }
+
+    private getTool(name: string): AgentTool {
         const tool = this.tools.get(name);
 
         if (!tool) {
@@ -52,7 +78,7 @@ export class AgentToolRegistry {
             );
         }
 
-        return tool.execute(input);
+        return tool;
     }
 
     /**
@@ -73,22 +99,31 @@ export class AgentToolRegistry {
 
         const allowed = new Set(allowedTools);
 
+        // Registered or not, a tool outside the allowlist is reported the
+        // same way, so the LLM learns nothing about tools beyond its own
+        // workflow.
+        const requireAllowed = (name: string): void => {
+            if (!allowed.has(name)) {
+                throw new AgentToolError(
+                    'not_permitted',
+                    `Tool "${truncate(name)}" is not available in this workflow`,
+                );
+            }
+        };
+
         return {
             definitions: [...allowed].map(
                 (name) => this.tools.get(name)!.definition,
             ),
             execute: async (name, input) => {
-                // Registered or not, a tool outside the allowlist is
-                // reported the same way, so the LLM learns nothing about
-                // tools beyond its own workflow.
-                if (!allowed.has(name)) {
-                    throw new AgentToolError(
-                        'not_permitted',
-                        `Tool "${truncate(name)}" is not available in this workflow`,
-                    );
-                }
+                requireAllowed(name);
 
                 return this.execute(name, input);
+            },
+            executeWithEvidence: async (name, input) => {
+                requireAllowed(name);
+
+                return this.executeWithEvidence(name, input);
             },
         };
     }

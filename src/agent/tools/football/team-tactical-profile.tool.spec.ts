@@ -61,11 +61,10 @@ function evidence(): TeamTacticalEvidence {
 
 describe('TeamTacticalProfileTool', () => {
     const loadEvidence = vi.fn<TeamTacticalRepository['loadEvidence']>();
-    const tool = new TeamTacticalProfileTool(
-        new TeamTacticalService({
-            loadEvidence,
-        } as unknown as TeamTacticalRepository),
-    );
+    const service = new TeamTacticalService({
+        loadEvidence,
+    } as unknown as TeamTacticalRepository);
+    const tool = new TeamTacticalProfileTool(service);
 
     beforeEach(() => {
         vi.resetAllMocks();
@@ -95,6 +94,23 @@ describe('TeamTacticalProfileTool', () => {
             clubId: 'c_1',
             season: SEASON,
             leagueId: null,
+        });
+    });
+
+    it('retains the unrounded service result, querying once', async () => {
+        const input = { clubId: 'c_1', season: SEASON };
+        const { result, evidence: retained } =
+            await tool.executeWithEvidence(input);
+        const original = retained!.value;
+
+        expect(loadEvidence).toHaveBeenCalledTimes(1);
+        expect(original).toEqual(await service.analyseTeamTactics(input));
+        expect(original.metrics.territory.possessionPct).toMatchObject({
+            value: 54.3333333,
+            coverage: { matchesWithData: 2 },
+        });
+        expect(result.metrics.territory.possessionPct).toEqual({
+            value: 54.333,
         });
     });
 
