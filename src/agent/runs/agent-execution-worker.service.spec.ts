@@ -22,6 +22,18 @@ import type {
     AgentEventHandler,
 } from '../types/agent-event.type.js';
 
+import {
+    InvalidTransferAnalysisDraftError,
+} from '../../football/transfer-analysis/transfer-analysis-draft.validation.js';
+
+import {
+    TransferAnalysisFailedError,
+} from '../../football/transfer-analysis/transfer-analysis.errors.js';
+
+import {
+    InvalidTransferAnalysisResultError,
+} from '../../football/transfer-analysis/transfer-analysis.validation.js';
+
 describe('AgentExecutionWorkerService', () => {
     const runs = {
         claimForProcessing: vi.fn(),
@@ -193,6 +205,56 @@ describe('AgentExecutionWorkerService', () => {
 
         expect(runs.releaseForRetry)
             .not.toHaveBeenCalled();
+    });
+
+    it('records a failed academy attempt without exposing its error', async () => {
+        academyAssessment.assess.mockRejectedValue(
+            new Error('Agent returned invalid assessment JSON'),
+        );
+
+        await expect(
+            service.process(runId, 2),
+        ).rejects.toThrow('Agent returned invalid assessment JSON');
+
+        expect(runs.appendEvent)
+            .toHaveBeenCalledWith(
+                runId,
+                token,
+                {
+                    type: 'attempt_failed',
+                    timestamp: expect.any(String),
+                    attempt: 2,
+                    maxAttempts: 3,
+                    retryScheduled: true,
+                    error: 'Agent execution failed',
+                },
+            );
+
+        expect(
+            runs.appendEvent.mock.invocationCallOrder[0],
+        ).toBeLessThan(
+            runs.releaseForRetry.mock.invocationCallOrder[0],
+        );
+    });
+
+    it('still releases a run when its attempt failure cannot be recorded', async () => {
+        academyAssessment.assess.mockRejectedValue(
+            new Error('Provider unavailable'),
+        );
+        runs.appendEvent.mockRejectedValue(
+            new Error('Agent run processing lease lost'),
+        );
+
+        await expect(
+            service.process(runId, 1),
+        ).rejects.toThrow('Provider unavailable');
+
+        expect(runs.releaseForRetry)
+            .toHaveBeenCalledWith(
+                runId,
+                token,
+                'Agent execution failed; retry pending',
+            );
     });
 
     it('rejects completion when ownership has been lost', async () => {
@@ -425,6 +487,144 @@ describe('AgentExecutionWorkerService', () => {
                     'Agent execution retry limit reached',
                 );
             expect(runs.releaseForRetry).not.toHaveBeenCalled();
+        });
+
+        describe('when the agent completed but its output failed', () => {
+            // The first live run: limitations returned as strings.
+            const draftError = new InvalidTransferAnalysisDraftError([
+                'tacticalAssessment.limitations[0] must be an object',
+                'tacticalAssessment.limitations[1] must be an object',
+            ]);
+            const description =
+                'The agent completed, but its draft failed validation: ' +
+                'tacticalAssessment.limitations[0] must be an object; ' +
+                'tacticalAssessment.limitations[1] must be an object.';
+
+            it('records the failed attempt and queues the run for retry with the reason', async () => {
+                transferAnalysis.analyse.mockRejectedValue(draftError);
+
+                await expect(
+                    service.process(runId, 1),
+                ).rejects.toBe(draftError);
+
+                expect(runs.appendEvent)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        {
+                            type: 'attempt_failed',
+                            timestamp: expect.any(String),
+                            attempt: 1,
+                            maxAttempts: 3,
+                            retryScheduled: true,
+                            error: description,
+                        },
+                    );
+
+                expect(runs.releaseForRetry)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        `Attempt 1 of 3 failed: ${description} Retry pending.`,
+                    );
+
+                expect(
+                    runs.appendEvent.mock.invocationCallOrder[0],
+                ).toBeLessThan(
+                    runs.releaseForRetry.mock.invocationCallOrder[0],
+                );
+                expect(runs.markCompleted).not.toHaveBeenCalled();
+                expect(runs.markFailed).not.toHaveBeenCalled();
+            });
+
+            it('keeps the reason when the retry limit is reached', async () => {
+                transferAnalysis.analyse.mockRejectedValue(draftError);
+
+                await service.process(runId, 3);
+
+                expect(runs.appendEvent)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        expect.objectContaining({
+                            type: 'attempt_failed',
+                            attempt: 3,
+                            retryScheduled: false,
+                            error: description,
+                        }),
+                    );
+
+                expect(runs.markFailed)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        `Agent execution retry limit reached. Last attempt: ${description}`,
+                    );
+                expect(runs.releaseForRetry).not.toHaveBeenCalled();
+            });
+
+            it('describes a draft that failed evidence verification', async () => {
+                transferAnalysis.analyse.mockRejectedValue(
+                    new TransferAnalysisFailedError(
+                        'unverifiable_output',
+                        ['candidates[0].playerId was not returned by a search'],
+                    ),
+                );
+
+                await expect(
+                    service.process(runId, 2),
+                ).rejects.toThrow('unverifiable_output');
+
+                expect(runs.releaseForRetry)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        'Attempt 2 of 3 failed: The agent completed, but its ' +
+                            'draft failed evidence verification (unverifiable_output): ' +
+                            'candidates[0].playerId was not returned by a search. ' +
+                            'Retry pending.',
+                    );
+            });
+
+            it('does not expose the issues of an assembly defect', async () => {
+                transferAnalysis.analyse.mockRejectedValue(
+                    new InvalidTransferAnalysisResultError(['internal detail']),
+                );
+
+                await expect(
+                    service.process(runId, 1),
+                ).rejects.toThrow('internal detail');
+
+                const [, , message] =
+                    runs.releaseForRetry.mock.calls[0];
+
+                expect(message).toBe(
+                    'Attempt 1 of 3 failed: The agent completed, but the ' +
+                        'assembled report failed validation. Retry pending.',
+                );
+            });
+
+            it('shortens and limits the issues reported', async () => {
+                transferAnalysis.analyse.mockRejectedValue(
+                    new InvalidTransferAnalysisDraftError([
+                        'a'.repeat(500),
+                        'second',
+                        'third',
+                        'fourth',
+                        'fifth',
+                    ]),
+                );
+
+                await expect(
+                    service.process(runId, 1),
+                ).rejects.toThrow();
+
+                const [, , message] =
+                    runs.releaseForRetry.mock.calls[0];
+
+                expect(message).toContain(`${'a'.repeat(199)}…; second; third (and 2 more).`);
+                expect(message).not.toContain('fourth');
+            });
         });
 
         it('does not analyse a duplicate delivery of a finished run', async () => {

@@ -19,7 +19,7 @@ export class AgentRunStreamService {
   stream(runId: string, afterSequence = 0): Observable<MessageEvent> {
     return defer(() => {
       let cursor = afterSequence;
-      let previousStatus: string | undefined;
+      let previousState: string | undefined;
 
       return timer(0, 1000).pipe(
         exhaustMap(async () => {
@@ -54,16 +54,25 @@ export class AgentRunStreamService {
                 status: run.status,
               },
             });
-          } else if (!terminal && run.status !== previousStatus) {
-            messages.push({
-              id: String(cursor),
-              type: "run_status",
-              data: {
-                status: run.status,
-              },
-            });
+          } else if (!terminal) {
+            // A run released for retry is queued again with an error
+            // message: a state of its own, not the initial queue. The
+            // message is only sent when set, and cleared by the next claim.
+            const errorMessage = run.errorMessage ?? null;
+            const state = JSON.stringify([run.status, errorMessage]);
 
-            previousStatus = run.status;
+            if (state !== previousState) {
+              messages.push({
+                id: String(cursor),
+                type: "run_status",
+                data: {
+                  status: run.status,
+                  ...(errorMessage === null ? {} : { errorMessage }),
+                },
+              });
+
+              previousState = state;
+            }
           }
 
           return {

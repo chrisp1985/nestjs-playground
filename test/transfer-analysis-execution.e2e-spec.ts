@@ -381,6 +381,76 @@ describe('Transfer analysis execution (e2e)', () => {
       expect(await runs.listEvents(runId)).toHaveLength(events.length);
     });
 
+    it('queues a run for retry, with the reason, when the completed agent returns a malformed draft', async () => {
+      const runId = await submit({
+        clubId: UNKNOWN_CLUB,
+        season: SEASON,
+        recommendationCount: 2,
+      });
+
+      // The first live run: tactical limitations returned as strings.
+      script.push(
+        toolUse('get_team_tactical_profile', {
+          clubId: UNKNOWN_CLUB,
+          season: SEASON,
+        }),
+        text({
+          executiveSummary: 'The club is not in the ingested data.',
+          tacticalAssessment: {
+            status: 'insufficient_evidence',
+            summary: 'No matches of the club were found.',
+            characteristics: [],
+            limitations: ['No ingested matches', 'No tactical metrics'],
+          },
+          squadNeeds: [],
+          candidates: [],
+          shortfallReason: 'The club could not be analysed.',
+          missingEvidence: ['Matches of the club.'],
+        }),
+      );
+
+      await expect(worker.process(runId, 1)).rejects.toThrow(
+        'tacticalAssessment.limitations[0] must be an object',
+      );
+
+      const reason =
+        'The agent completed, but its draft failed validation: ' +
+        'tacticalAssessment.limitations[0] must be an object; ' +
+        'tacticalAssessment.limitations[1] must be an object.';
+
+      expect(await runs.findById(runId)).toMatchObject({
+        status: 'queued',
+        result: null,
+        processingToken: null,
+        errorMessage: `Attempt 1 of 3 failed: ${reason} Retry pending.`,
+      });
+
+      const events = await runs.listEvents(runId);
+
+      // The agent run succeeded; the attempt failed after it.
+      expect(events.map((event) => event.eventType).slice(-2)).toEqual([
+        'agent_completed',
+        'attempt_failed',
+      ]);
+      expect(events.at(-1)?.payload).toMatchObject({
+        type: 'attempt_failed',
+        attempt: 1,
+        maxAttempts: 3,
+        retryScheduled: true,
+        error: reason,
+      });
+
+      // The run, as the React client reads it.
+      const response = await request(app.getHttpServer())
+        .get(`/agent-runs/${runId}`)
+        .expect(200);
+
+      expect(response.body).toMatchObject({
+        status: 'queued',
+        errorMessage: `Attempt 1 of 3 failed: ${reason} Retry pending.`,
+      });
+    });
+
     it('fails a run with an invalid stored request without calling the LLM', async () => {
       const run = await runs.create(
         'football_transfer_analysis',

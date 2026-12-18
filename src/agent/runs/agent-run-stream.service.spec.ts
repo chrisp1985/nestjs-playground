@@ -25,10 +25,14 @@ describe('AgentRunStreamService', () => {
 
     let service: AgentRunStreamService;
 
-    function createRun(status: AgentRunStatus): AgentRun {
+    function createRun(
+        status: AgentRunStatus,
+        errorMessage: string | null = null,
+    ): AgentRun {
         return Object.assign(new AgentRun(), {
             runId,
             status,
+            errorMessage,
         });
     }
 
@@ -190,6 +194,33 @@ describe('AgentRunStreamService', () => {
                 { status: 'completed' },
             ]);
     });
+
+    it('reports a run queued again for retry, with its error message', async () => {
+        const retry =
+            'Attempt 1 of 3 failed: The agent completed, but its draft failed validation: x. Retry pending.';
+
+        findById
+            .mockResolvedValueOnce(createRun('processing'))
+            .mockResolvedValueOnce(createRun('processing'))
+            .mockResolvedValueOnce(createRun('queued', retry))
+            .mockResolvedValueOnce(createRun('queued', retry))
+            .mockResolvedValueOnce(createRun('processing'))
+            .mockResolvedValueOnce(createRun('completed'));
+
+        listEvents.mockResolvedValue([]);
+
+        const messages = await lastValueFrom(
+            service.stream(runId).pipe(toArray()),
+        );
+
+        expect(messages.map(message => message.data))
+            .toEqual([
+                { status: 'processing' },
+                { status: 'queued', errorMessage: retry },
+                { status: 'processing' },
+                { status: 'completed' },
+            ]);
+    }, 10_000);
 
     it('maintains independent cursors for subscribers', async () => {
         findById.mockResolvedValue(

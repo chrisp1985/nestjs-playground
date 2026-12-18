@@ -1,6 +1,9 @@
+import { InvalidTransferAnalysisDraftError } from './transfer-analysis-draft.validation.js';
 import type { TransferAnalysisCriteria } from './transfer-analysis.dto.js';
+import { TransferAnalysisFailedError } from './transfer-analysis.errors.js';
 import {
   InvalidTransferAnalysisRequestError,
+  InvalidTransferAnalysisResultError,
   validateTransferAnalysisRequest,
 } from './transfer-analysis.validation.js';
 
@@ -43,4 +46,48 @@ export function persistedTransferAnalysisCriteria(run: {
   }
 
   return criteria;
+}
+
+const MAX_REPORTED_ISSUES = 3;
+const MAX_ISSUE_LENGTH = 200;
+
+/**
+ * A user-facing description of why an attempt failed after the agent itself
+ * completed, for the run's persisted error message and events; null for any
+ * other failure, whose details are not exposed.
+ *
+ * Validation and verification issues are written by the application (they
+ * may quote a value the LLM returned), so a few of them are shown, shortened,
+ * to make a failed attempt understandable. A defect in the assembly is not
+ * the LLM's output, so its issues are not.
+ */
+export function describeTransferAnalysisFailure(
+  error: unknown,
+): string | null {
+  if (error instanceof InvalidTransferAnalysisDraftError) {
+    return `The agent completed, but its draft failed validation: ${summariseIssues(error.issues)}`;
+  }
+
+  if (error instanceof TransferAnalysisFailedError) {
+    return `The agent completed, but its draft failed evidence verification (${error.code}): ${summariseIssues(error.issues)}`;
+  }
+
+  if (error instanceof InvalidTransferAnalysisResultError) {
+    return 'The agent completed, but the assembled report failed validation.';
+  }
+
+  return null;
+}
+
+function summariseIssues(issues: readonly string[]): string {
+  const shown = issues
+    .slice(0, MAX_REPORTED_ISSUES)
+    .map((issue) =>
+      issue.length > MAX_ISSUE_LENGTH
+        ? `${issue.slice(0, MAX_ISSUE_LENGTH - 1)}…`
+        : issue,
+    );
+  const more = issues.length - shown.length;
+
+  return `${shown.join('; ')}${more > 0 ? ` (and ${more} more)` : ''}.`;
 }

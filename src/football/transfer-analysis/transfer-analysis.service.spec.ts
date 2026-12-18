@@ -649,6 +649,107 @@ describe('TransferAnalysisService', () => {
       expect(complete).toHaveBeenCalledTimes(6);
     });
 
+    it('rejects tactical limitations given as strings, after the agent completed', async () => {
+      // The first live run: limitations in the shape of missingEvidence.
+      const { analyse, run } = setup();
+      const malformed = {
+        ...draft([], {
+          shortfallReason: 'Too few matches.',
+          missingEvidence: ['More matches of the club.'],
+        }),
+        tacticalAssessment: {
+          ...draft([]).tacticalAssessment,
+          limitations: ['Only two matches ingested', 'No pressing data'],
+        },
+      } as unknown as TransferAnalysisDraft;
+
+      const error = await analyse(CLUB_STEPS, malformed).catch(
+        (caught: unknown) => caught,
+      );
+
+      expect(error).toBeInstanceOf(InvalidTransferAnalysisDraftError);
+      expect((error as InvalidTransferAnalysisDraftError).issues).toEqual([
+        'tacticalAssessment.limitations[0] must be an object',
+        'tacticalAssessment.limitations[1] must be an object',
+      ]);
+
+      // The agent run itself succeeded: the workflow failed after it.
+      await expect(run.mock.results[0].value).resolves.toMatchObject({
+        response: JSON.stringify(malformed),
+      });
+    });
+
+    it('verifies tactical limitations given as evidence-backed observations', async () => {
+      const { analyse } = setup();
+      const limitation = {
+        statement: 'Creates few chances for a possession side.',
+        evidence: [
+          {
+            kind: 'team_metric' as const,
+            metric: 'creation.chancesCreated',
+            measure: 'per_match' as const,
+          },
+        ],
+      };
+      const { result } = await analyse(
+        CLUB_STEPS,
+        draft([], {
+          tacticalAssessment: {
+            ...draft([]).tacticalAssessment,
+            limitations: [limitation],
+          },
+          squadNeeds: [],
+          executiveSummary: 'A possession side that creates little.',
+          shortfallReason: 'No search was justified.',
+          missingEvidence: ['Candidate searches for a need.'],
+        }),
+      );
+
+      expect(result.tacticalAssessment.limitations).toEqual([
+        {
+          statement: limitation.statement,
+          evidence: [
+            expect.objectContaining({
+              kind: 'team_metric',
+              metric: 'creation.chancesCreated',
+              measure: 'per_match',
+            }),
+          ],
+        },
+      ]);
+    });
+
+    it('completes an insufficient-evidence draft for a club with match data', async () => {
+      const { analyse } = setup();
+      const { result } = await analyse(
+        CLUB_STEPS,
+        draft([], {
+          executiveSummary: 'Too few matches to judge the club.',
+          tacticalAssessment: {
+            status: 'insufficient_evidence',
+            summary: 'A handful of matches in a 4-3-3; not conclusive.',
+            characteristics: [],
+            limitations: [],
+          },
+          squadNeeds: [],
+          shortfallReason: 'No need could be identified from so few matches.',
+          missingEvidence: ['More matches of the club this season.'],
+        }),
+      );
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(result).toMatchObject({
+        outcome: 'insufficient_evidence',
+        tacticalAssessment: {
+          status: 'insufficient_evidence',
+          characteristics: [],
+          limitations: [],
+        },
+        recommendations: [],
+        missingEvidence: ['More matches of the club this season.'],
+      });
+    });
+
     it('propagates agent failures', async () => {
       const { analyse } = setup();
 

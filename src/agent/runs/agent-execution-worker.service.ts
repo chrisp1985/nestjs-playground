@@ -19,6 +19,7 @@ import {
 } from '../../football/transfer-analysis/transfer-analysis.service.js';
 
 import {
+    describeTransferAnalysisFailure,
     persistedTransferAnalysisCriteria,
     TRANSFER_ANALYSIS_RUN_TYPE,
 } from '../../football/transfer-analysis/transfer-analysis.run.js';
@@ -38,6 +39,12 @@ const ACADEMY_PROMOTION_RUN_TYPE = 'academy_promotion';
 type RunPlan =
     | {
         execute: (onEvent: AgentEventHandler) => Promise<unknown>;
+        /**
+         * A user-facing description of an execution failure the workflow
+         * recognises, such as output that failed its validation; null (or
+         * no function) for anything else, whose details are not exposed.
+         */
+        describeFailure?: (error: unknown) => string | null;
     }
     | {
         failure: string;
@@ -122,11 +129,30 @@ export class AgentExecutionWorkerService {
                     : String(error),
             );
 
-            if (receiveCount >= MAX_RECEIVE_COUNT) {
+            const description =
+                plan.describeFailure?.(error) ?? null;
+            const retryScheduled =
+                receiveCount < MAX_RECEIVE_COUNT;
+
+            await this.recordAttemptFailure(
+                runId,
+                processingToken,
+                {
+                    attempt: receiveCount,
+                    retryScheduled,
+                    error:
+                        description ??
+                        'Agent execution failed',
+                },
+            );
+
+            if (!retryScheduled) {
                 await this.fail(
                     runId,
                     processingToken,
-                    'Agent execution retry limit reached',
+                    description
+                        ? `Agent execution retry limit reached. Last attempt: ${description}`
+                        : 'Agent execution retry limit reached',
                 );
 
                 return;
@@ -135,7 +161,9 @@ export class AgentExecutionWorkerService {
             const released = await this.runs.releaseForRetry(
                 runId,
                 processingToken,
-                'Agent execution failed; retry pending',
+                description
+                    ? `Attempt ${receiveCount} of ${MAX_RECEIVE_COUNT} failed: ${description} Retry pending.`
+                    : 'Agent execution failed; retry pending',
             );
 
             if (!released) {
@@ -203,6 +231,7 @@ export class AgentExecutionWorkerService {
                         criteria,
                         onEvent,
                     ),
+                describeFailure: describeTransferAnalysisFailure,
             };
         } catch (error: unknown) {
             if (
@@ -218,6 +247,44 @@ export class AgentExecutionWorkerService {
             return {
                 failure: 'Invalid transfer analysis request',
             };
+        }
+    }
+
+    /**
+     * Records the end of a failed attempt in the run's event stream, so a
+     * client can tell it from an attempt still in progress: after
+     * `agent_completed`, the workflow may still reject the agent's output.
+     * Best effort: the run's status and error message, written next, are
+     * what decide the outcome.
+     */
+    private async recordAttemptFailure(
+        runId: string,
+        processingToken: string,
+        failure: {
+            attempt: number;
+            retryScheduled: boolean;
+            error: string;
+        },
+    ): Promise<void> {
+        try {
+            await this.runs.appendEvent(
+                runId,
+                processingToken,
+                {
+                    type: 'attempt_failed',
+                    timestamp: new Date().toISOString(),
+                    maxAttempts: MAX_RECEIVE_COUNT,
+                    ...failure,
+                },
+            );
+        } catch (error: unknown) {
+            this.logger.warn(
+                `Agent run ${runId} attempt failure was not recorded: ${
+                    error instanceof Error
+                        ? error.message
+                        : String(error)
+                }`,
+            );
         }
     }
 

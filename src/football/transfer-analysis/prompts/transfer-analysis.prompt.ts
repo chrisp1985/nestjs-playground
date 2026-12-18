@@ -34,7 +34,18 @@ const OUTPUT_SHAPE: TransferAnalysisDraft = {
         ],
       },
     ],
-    limitations: [],
+    limitations: [
+      {
+        statement: 'An observed tactical weakness, e.g. few chances created',
+        evidence: [
+          {
+            kind: 'team_metric',
+            metric: 'creation.chancesCreated',
+            measure: 'per_match',
+          },
+        ],
+      },
+    ],
   },
   squadNeeds: [
     {
@@ -64,6 +75,24 @@ const OUTPUT_SHAPE: TransferAnalysisDraft = {
   ],
   shortfallReason: null,
   missingEvidence: [],
+};
+
+/**
+ * A valid draft for a club whose ingested matches are too few to judge. It
+ * cites no evidence it does not have: the gaps go in missingEvidence.
+ */
+const INSUFFICIENT_EVIDENCE_SHAPE: TransferAnalysisDraft = {
+  executiveSummary: 'Why the ingested matches are too few to assess the club',
+  tacticalAssessment: {
+    status: 'insufficient_evidence',
+    summary: 'What little was observed, and why it is not conclusive',
+    characteristics: [],
+    limitations: [],
+  },
+  squadNeeds: [],
+  candidates: [],
+  shortfallReason: 'Why no candidate can be proposed from this evidence',
+  missingEvidence: ['Evidence that was needed but not available'],
 };
 
 const UNSUPPORTED_POSITION_RULES = Object.entries(UNSUPPORTED_POSITIONS)
@@ -148,9 +177,29 @@ Finish with only a JSON object of this shape, without Markdown fences or
 other text. The values are illustrative:
 ${JSON.stringify(OUTPUT_SHAPE, null, 1)}
 
+When match coverage is very limited (for example only one or two ingested
+matches, or the tools report the club as unknown), do not stretch it into
+conclusions. Return a valid draft like this one instead, still as the only
+output. Keep any characteristic, limitation or squad need you can still back
+with retrieved evidence; never invent one to fill a list. If the club is
+unknown or has no ingested matches in scope, leave characteristics,
+limitations, squadNeeds and candidates all empty:
+${JSON.stringify(INSUFFICIENT_EVIDENCE_SHAPE, null, 1)}
+
 Output rules:
 - status: ${ASSESSMENT_STATUSES.join(' or ')}; assessed needs at least one
-  characteristic. limitations are observed tactical weaknesses.
+  characteristic. Use insufficient_evidence when the matches are too few to
+  characterise how the club plays.
+- characteristics and limitations: lists of observation objects, each with a
+  statement and at least one evidence reference, exactly like the
+  characteristic shown. Never a bare string. limitations are evidence-backed
+  tactical weaknesses observed in the club's own play, such as a team metric
+  that is low for how it plays. Either list may be empty.
+- missingEvidence: a list of plain strings naming evidence that was needed but
+  not available (unreported metrics, too few matches, failed or empty
+  searches). It is not a tactical weakness and cites no evidence. A gap or
+  caveat you cannot back with a retrieved reference belongs here, never in
+  limitations. At least one entry when you propose no candidate.
 - priority: ${PRIORITIES.join(', ')}. List each position at most once.
 - evidence: at least one reference per item, of the four kinds shown, only to
   data you retrieved. Give references without values; the application adds
@@ -167,7 +216,6 @@ Output rules:
   may still remove or reorder them.
 - shortfallReason: a text when you propose fewer than recommendationCount
   candidates, otherwise null.
-- missingEvidence: at least one entry when you propose no candidate.
 - Keep each text to one to three sentences, and each list except candidates
   to at most ten entries.
 `;

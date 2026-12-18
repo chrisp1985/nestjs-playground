@@ -18,13 +18,32 @@ import {
 } from '../transfer-analysis.validation.js';
 import { TRANSFER_ANALYSIS_SYSTEM_PROMPT as PROMPT } from './transfer-analysis.prompt.js';
 
-/** The output shape, read back from the prompt text as the LLM sees it. */
-function outputShape(): TransferAnalysisDraft {
-  const start = PROMPT.indexOf('\n{\n');
-  const end = PROMPT.indexOf('\n}\n', start);
+/** The example drafts, read back from the prompt text as the LLM sees them. */
+function exampleDrafts(): TransferAnalysisDraft[] {
+  const drafts: TransferAnalysisDraft[] = [];
+  let start = PROMPT.indexOf('\n{\n');
 
-  return JSON.parse(PROMPT.slice(start, end + 2)) as TransferAnalysisDraft;
+  while (start !== -1) {
+    const end = PROMPT.indexOf('\n}\n', start);
+
+    drafts.push(JSON.parse(PROMPT.slice(start, end + 2)));
+    start = PROMPT.indexOf('\n{\n', end);
+  }
+
+  return drafts;
 }
+
+/** The main output shape: the first example. */
+function outputShape(): TransferAnalysisDraft {
+  return exampleDrafts()[0];
+}
+
+/** The example for a club with very limited match coverage. */
+function insufficientEvidenceShape(): TransferAnalysisDraft {
+  return exampleDrafts()[1];
+}
+
+const ANY_CRITERIA = { recommendationCount: 1, positions: null };
 
 function keysOf(value: unknown): string[] {
   if (typeof value !== 'object' || value === null) {
@@ -82,13 +101,38 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
     );
   });
 
-  it('shows an output shape that the draft validation accepts', () => {
-    expect(() =>
-      parseTransferAnalysisDraft(outputShape(), {
-        recommendationCount: 1,
-        positions: null,
-      }),
-    ).not.toThrow();
+  it('shows exactly two example drafts', () => {
+    expect(exampleDrafts()).toHaveLength(2);
+  });
+
+  it('shows example drafts that the draft validation accepts', () => {
+    for (const draft of exampleDrafts()) {
+      expect(() =>
+        parseTransferAnalysisDraft(draft, ANY_CRITERIA),
+      ).not.toThrow();
+    }
+  });
+
+  it('distinguishes tactical limitations from missing evidence', () => {
+    const text = PROMPT.replace(/\s+/g, ' ');
+
+    expect(text).toContain(
+      'characteristics and limitations: lists of observation objects, each with a statement and at least one evidence reference',
+    );
+    expect(text).toContain('Never a bare string.');
+    expect(text).toContain(
+      'missingEvidence: a list of plain strings naming evidence that was needed but not available',
+    );
+    expect(text).toContain('belongs here, never in limitations.');
+  });
+
+  it('explains how to report very limited match coverage', () => {
+    const text = PROMPT.replace(/\s+/g, ' ');
+
+    expect(text).toContain('When match coverage is very limited');
+    expect(text).toContain(
+      'leave characteristics, limitations, squadNeeds and candidates all empty',
+    );
   });
 
   it('leaves the metric catalogue to the tool definitions', () => {
@@ -136,10 +180,13 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
       const shape = outputShape();
       const evidence = [
         ...shape.tacticalAssessment.characteristics,
+        ...shape.tacticalAssessment.limitations,
         ...shape.squadNeeds,
       ].flatMap((item) => item.evidence);
 
-      expect(evidence.map((item) => item.kind).toSorted()).toEqual([
+      expect(
+        [...new Set(evidence.map((item) => item.kind))].toSorted(),
+      ).toEqual([
         'formation',
         'player_metric',
         'position_usage',
@@ -158,6 +205,31 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
       }
     });
 
+    it('shows a non-empty list of limitations as observation objects', () => {
+      const { limitations } = outputShape().tacticalAssessment;
+
+      expect(limitations.length).toBeGreaterThan(0);
+
+      for (const limitation of limitations) {
+        expect(Object.keys(limitation).toSorted()).toEqual([
+          'evidence',
+          'statement',
+        ]);
+        expect(typeof limitation.statement).toBe('string');
+        expect(limitation.evidence.length).toBeGreaterThan(0);
+      }
+    });
+
+    it('shows missing evidence as strings', () => {
+      for (const draft of exampleDrafts()) {
+        expect(Array.isArray(draft.missingEvidence)).toBe(true);
+
+        for (const entry of draft.missingEvidence) {
+          expect(typeof entry).toBe('string');
+        }
+      }
+    });
+
     it('proposes a candidate only for an identified need', () => {
       const { candidates, squadNeeds } = outputShape();
       const needs = squadNeeds.map((need) => need.position);
@@ -167,6 +239,38 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
         expect(
           candidate.relevantMetrics.every((id) => findCandidateMetric(id)),
         ).toBe(true);
+      }
+    });
+  });
+
+  describe('insufficient-evidence example', () => {
+    it('reports insufficient evidence without inventing conclusions', () => {
+      const draft = insufficientEvidenceShape();
+
+      expect(draft.tacticalAssessment).toMatchObject({
+        status: 'insufficient_evidence',
+        characteristics: [],
+        limitations: [],
+      });
+      expect(draft.squadNeeds).toEqual([]);
+      expect(draft.candidates).toEqual([]);
+    });
+
+    it('explains the shortfall and lists the missing evidence', () => {
+      const draft = insufficientEvidenceShape();
+
+      expect(typeof draft.shortfallReason).toBe('string');
+      expect(draft.missingEvidence.length).toBeGreaterThan(0);
+    });
+
+    it('is accepted for any requested recommendation count', () => {
+      for (const recommendationCount of [1, 3, 10]) {
+        expect(() =>
+          parseTransferAnalysisDraft(insufficientEvidenceShape(), {
+            recommendationCount,
+            positions: ['centre_back'],
+          }),
+        ).not.toThrow();
       }
     });
   });

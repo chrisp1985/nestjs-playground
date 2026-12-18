@@ -430,3 +430,96 @@ describe('decodeTransferAnalysisDraft', () => {
     );
   });
 });
+
+/*
+ * Regression: the first live transfer analysis returned its tactical
+ * limitations as plain strings, the shape of missingEvidence, and failed with
+ * "tacticalAssessment.limitations[0] must be an object; ...[1] must be an
+ * object". The validation must keep rejecting that, and accept the same
+ * content once each limitation is an observation with evidence.
+ */
+describe('tactical limitations returned as strings (first live run)', () => {
+  const limitedCoverage = {
+    executiveSummary:
+      'Only two matches of the club are ingested, too few to judge its needs.',
+    tacticalAssessment: {
+      status: 'insufficient_evidence',
+      summary: 'Two matches in a 4-2-3-1; not enough to characterise its play.',
+      characteristics: [],
+      limitations: [
+        'Only two matches ingested',
+        'No pressing metrics reported',
+      ],
+    },
+    squadNeeds: [],
+    candidates: [],
+    shortfallReason: 'Too few ingested matches to identify a need.',
+    missingEvidence: ['Further matches of the club this season'],
+  };
+
+  it('rejects the malformed live response with the reported issues', () => {
+    const response = JSON.stringify(limitedCoverage);
+
+    expect(() => decodeTransferAnalysisDraft(response, criteria)).toThrow(
+      'Invalid transfer analysis draft: tacticalAssessment.limitations[0] must be an object; tacticalAssessment.limitations[1] must be an object',
+    );
+    expect(issuesOf(limitedCoverage)).toEqual([
+      'tacticalAssessment.limitations[0] must be an object',
+      'tacticalAssessment.limitations[1] must be an object',
+    ]);
+  });
+
+  it('rejects a limitation without evidence', () => {
+    expect(
+      issuesOf(
+        withValue(['tacticalAssessment', 'limitations', 0], {
+          statement: 'Progresses the ball rarely.',
+          evidence: [],
+        }),
+      ),
+    ).toEqual([
+      expect.stringMatching(/^tacticalAssessment\.limitations\[0\]\.evidence /),
+    ]);
+  });
+
+  it('accepts the coverage gaps moved to missingEvidence', () => {
+    const corrected = {
+      ...limitedCoverage,
+      tacticalAssessment: {
+        ...limitedCoverage.tacticalAssessment,
+        limitations: [],
+      },
+      missingEvidence: [
+        ...limitedCoverage.tacticalAssessment.limitations,
+        ...limitedCoverage.missingEvidence,
+      ],
+    };
+
+    expect(
+      decodeTransferAnalysisDraft(JSON.stringify(corrected), criteria),
+    ).toEqual(corrected);
+  });
+
+  it('accepts limitations given as evidence-backed observations', () => {
+    const corrected = {
+      ...limitedCoverage,
+      tacticalAssessment: {
+        ...limitedCoverage.tacticalAssessment,
+        limitations: [
+          {
+            statement: 'Created few chances in the two observed matches.',
+            evidence: [
+              {
+                kind: 'team_metric',
+                metric: 'creation.chancesCreated',
+                measure: 'per_match',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    expect(parseTransferAnalysisDraft(corrected, criteria)).toEqual(corrected);
+  });
+});
