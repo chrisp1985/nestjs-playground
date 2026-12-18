@@ -16,6 +16,10 @@ import {
 } from '../../academy/academy-assessment-submission.controller.js';
 
 import {
+    TransferAnalysisModule,
+} from '../../football/transfer-analysis/transfer-analysis.module.js';
+
+import {
     AgentExecutionWorkerService,
 } from './agent-execution-worker.service.js';
 
@@ -36,6 +40,8 @@ import {
         AgentRunModule,
         AcademyModule,
         AcademyAssessmentModule,
+        // Read-only football tools only, via AgentModule; not FootballModule.
+        TransferAnalysisModule,
     ],
     controllers: [
         AgentRunController,

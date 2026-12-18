@@ -103,6 +103,44 @@ describe('AgentRunService (integration)', () => {
         });
     });
 
+    it('stores no request for a run identified by its subject alone', async () => {
+        const run = await createRun();
+
+        expect(
+            (await service.findById(run.runId))?.request,
+        ).toBeNull();
+    });
+
+    it('persists a run request as JSONB', async () => {
+        const request = {
+            clubId: 'c_home',
+            season: '2026/2027',
+            leagueId: null,
+            recruitmentLeagueIds: ['l_1', 'l_2'],
+            recommendationCount: 3,
+            positions: ['striker'],
+        };
+
+        const run = await service.create(
+            'integration_test',
+            'c_home',
+            request,
+        );
+
+        createdRunIds.push(run.runId);
+
+        expect(
+            (await service.findById(run.runId))?.request,
+        ).toEqual(request);
+
+        const [row]: { type: string }[] = await dataSource.query(
+            'SELECT jsonb_typeof(request) AS type FROM agent_runs WHERE "runId" = $1',
+            [run.runId],
+        );
+
+        expect(row.type).toBe('object');
+    });
+
     it('allows only one concurrent worker to claim a run', async () => {
         const run = await createRun();
 

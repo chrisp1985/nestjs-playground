@@ -30,6 +30,15 @@ export class AgentRun {
     })
     status!: AgentRunStatus;
 
+    /**
+     * What the run was asked to do, beyond its subject: the validated input
+     * of workflows that need one (e.g. transfer analysis criteria). Null for
+     * workflows identified by subjectId alone, such as academy promotion.
+     * Kept here, not in the queue message, which carries only the run ID.
+     */
+    @Column({ type: 'jsonb', nullable: true })
+    request!: unknown;
+
     @Column({ type: 'jsonb', nullable: true })
     result!: unknown;
 

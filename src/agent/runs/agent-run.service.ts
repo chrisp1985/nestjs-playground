@@ -18,13 +18,26 @@ export class AgentRunService {
             Repository<AgentRunEvent>,
     ) {}
 
+    /**
+     * Queues a run. `request` is the workflow's persisted input, stored as
+     * JSONB; omit it for workflows identified by subjectId alone.
+     */
     async create(
         runType: string,
         subjectId: string,
+        request?: unknown,
     ): Promise<AgentRun> {
+        if (
+            request !== undefined &&
+            JSON.stringify(request) === undefined
+        ) {
+            throw new Error('Agent run request is not serializable');
+        }
+
         const run = this.repository.create({
             runType,
             subjectId,
+            request: request ?? null,
             status: 'queued',
         });
 

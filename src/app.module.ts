@@ -18,6 +18,7 @@ import { AgentModule } from './agent/agent.module.js';
 import { AcademyAssessmentModule } from './academy/academy-assessment.module.js';
 import { TransferAnalysisModule } from './football/transfer-analysis/transfer-analysis.module.js';
 import { AgentRunModule } from './agent/runs/agent-run.module.js';
+import { FootballHttpModule } from './football/football-http.module.js';
 import {
     AgentExecutionModule,
 } from './agent/runs/agent-execution.module.js';
@@ -44,6 +45,7 @@ import {
     TransferAnalysisModule,
     AgentRunModule,
     AgentExecutionModule,
+    FootballHttpModule,
   ],
   controllers: [AppController],
   providers: [

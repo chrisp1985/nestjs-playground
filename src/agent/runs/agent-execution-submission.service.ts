@@ -22,9 +22,15 @@ export class AgentExecutionSubmissionService {
             AgentExecutionPublisherService,
     ) {}
 
+    /**
+     * Persists the run, with its optional request, then queues it. The
+     * message carries the run ID only: the worker reads everything else from
+     * the database.
+     */
     async submit(
         runType: string,
         subjectId: string,
+        request?: unknown,
     ): Promise<{
         runId: string;
         status: 'queued';
@@ -32,6 +38,7 @@ export class AgentExecutionSubmissionService {
         const run = await this.runs.create(
             runType,
             subjectId,
+            request,
         );
 
         try {
