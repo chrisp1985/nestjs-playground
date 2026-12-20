@@ -1243,6 +1243,54 @@ describe('TransferAnalysisService', () => {
       );
     });
 
+    it('ignores a redundant shortfall reason when enough candidates are proposed and all pass', async () => {
+      const { analyse } = setup();
+      const { result } = await analyse(
+        [...CLUB_STEPS, search()],
+        draft(
+          [
+            proposal('p_brook', 'Ben Brook'),
+            proposal('p_archer', 'Alex Archer'),
+          ],
+          { shortfallReason: 'Could not find a third option.' },
+        ),
+      );
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(result.recommendations).toHaveLength(2);
+      expect(result.shortfall).toBeNull();
+    });
+
+    it('derives the shortfall from exclusions, not a redundant draft reason', async () => {
+      const { analyse } = setup();
+      const { result } = await analyse(
+        [...CLUB_STEPS, search()],
+        draft(
+          [
+            proposal('p_archer', 'Alex Archer'),
+            proposal('p_ennis', 'Eli Ennis'),
+          ],
+          {
+            shortfallReason: 'Strikers are scarce this season.',
+            executiveSummary: 'One striker stands out.',
+          },
+        ),
+      );
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(
+        result.recommendations.map((item) => item.player.playerId),
+      ).toEqual(['p_archer']);
+      expect(result.shortfall).toEqual({
+        requested: 2,
+        provided: 1,
+        reason: expect.stringMatching(
+          /^1 of 2 proposed candidates did not pass verification or scoring\. Eli Ennis: /,
+        ),
+      });
+      expect(result.shortfall?.reason).not.toContain('scarce');
+    });
+
     it('reports an unknown club as insufficient evidence', async () => {
       const { analyse } = setup();
       const { result } = await analyse(

@@ -374,12 +374,59 @@ describe('parseTransferAnalysisDraft', () => {
       ]);
     });
 
-    it('rejects a shortfall reason when enough candidates are proposed', () => {
+    it.each([
+      ['exactly', 2],
+      ['more than', 3],
+    ])(
+      'normalises a shortfall reason to null when %s the requested count is proposed',
+      (_, count) => {
+        const draft = parseTransferAnalysisDraft(
+          validDraft({
+            candidates: candidates(count),
+            shortfallReason: 'Could not find more.',
+          }),
+          criteria,
+        );
+
+        expect(draft.shortfallReason).toBeNull();
+        expect(draft.candidates).toHaveLength(count);
+      },
+    );
+
+    it.each([[''], ['   '], [42], [{}], [['reason']], ['x'.repeat(4_001)]])(
+      'still rejects a malformed shortfall reason (%j) when enough candidates are proposed',
+      (value) => {
+        expect(
+          issuesOf(validDraft({ shortfallReason: value as never })),
+        ).toEqual([
+          'shortfallReason must be a non-empty string of at most 4000 characters',
+        ]);
+      },
+    );
+
+    it('rejects a malformed shortfall reason below the requested count', () => {
       expect(
-        issuesOf(validDraft({ shortfallReason: 'Could not find more.' })),
+        issuesOf(
+          validDraft({
+            candidates: candidates(1),
+            shortfallReason: 7 as never,
+          }),
+        ),
       ).toEqual([
-        'shortfallReason must be null when at least the requested number of candidates is proposed',
+        'shortfallReason must be a non-empty string of at most 4000 characters',
       ]);
+    });
+
+    it('keeps a shortfall reason below the requested count', () => {
+      expect(
+        parseTransferAnalysisDraft(
+          validDraft({
+            candidates: candidates(1),
+            shortfallReason: 'Only one fits.',
+          }),
+          criteria,
+        ).shortfallReason,
+      ).toBe('Only one fits.');
     });
 
     it('requires missing evidence when nothing is proposed', () => {

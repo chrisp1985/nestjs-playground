@@ -124,7 +124,7 @@ export function parseTransferAnalysisDraft(
     issues,
     candidate,
   );
-  const shortfallReason =
+  let shortfallReason =
     draft.shortfallReason === null
       ? null
       : text(draft.shortfallReason, 'shortfallReason', issues);
@@ -150,10 +150,12 @@ export function parseTransferAnalysisDraft(
       );
     }
 
-    if (enough && draft.shortfallReason !== null) {
-      issues.push(
-        'shortfallReason must be null when at least the requested number of candidates is proposed',
-      );
+    // A reason given alongside enough candidates is redundant, not wrong:
+    // it is dropped rather than failing the run. Its type is still checked
+    // above, so a malformed value is rejected. Any shortfall the report shows
+    // is derived later from the candidates that pass verification and scoring.
+    if (enough) {
+      shortfallReason = null;
     }
 
     if (candidates.length === 0 && missingEvidence?.length === 0) {
