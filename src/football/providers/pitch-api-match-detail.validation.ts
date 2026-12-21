@@ -233,24 +233,34 @@ function parseLineupPlayer(
     };
 }
 
+/*
+ * PitchAPI sends an empty or whitespace-only coach name when the coach is
+ * unknown. That carries no more information than a null coach, so it is
+ * normalised to null. The coach must still be null or an object, and its name
+ * must still be present and a string.
+ */
+function parseLineupCoach(
+    value: unknown,
+    endpoint: string,
+    field: string,
+): PitchApiLineupSide['coach'] {
+    if (value === null) {
+        return null;
+    }
+
+    const coach = requireObject(value, endpoint, field);
+    const name = requireString(coach.name, endpoint, `${field}.name`);
+
+    return name.trim().length === 0 ? null : { name };
+}
+
 function parseLineupSide(
     value: unknown,
     endpoint: string,
     field: string,
 ): PitchApiLineupSide {
     const side = requireObject(value, endpoint, field);
-
-    const coach =
-        side.coach === null
-            ? null
-            : {
-                  name: requireNonBlankString(
-                      requireObject(side.coach, endpoint, `${field}.coach`)
-                          .name,
-                      endpoint,
-                      `${field}.coach.name`,
-                  ),
-              };
+    const coach = parseLineupCoach(side.coach, endpoint, `${field}.coach`);
 
     return {
         formation: requireNullableNonBlankString(

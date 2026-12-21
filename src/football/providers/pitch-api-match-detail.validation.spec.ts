@@ -278,6 +278,90 @@ describe('parseMatchLineupsResponse', () => {
         );
     });
 
+    describe('coach', () => {
+        it('keeps a valid coach name unchanged', () => {
+            const parsed = parseMatchLineupsResponse(
+                lineups({ home: lineupSide({ coach: { name: ' Coach ' } }) }),
+                ENDPOINT,
+            );
+
+            expect(parsed.home.coach).toEqual({ name: ' Coach ' });
+            expect(parsed.away.coach).toEqual({ name: 'Coach' });
+        });
+
+        it.each([
+            ['empty', ''],
+            ['whitespace-only', ' \t\n '],
+        ])('normalises an %s coach name to a null coach', (_label, name) => {
+            const parsed = parseMatchLineupsResponse(
+                lineups({
+                    home: lineupSide({ coach: { name, extra: true } }),
+                }),
+                ENDPOINT,
+            );
+
+            expect(parsed.home.coach).toBeNull();
+            expect(parsed.away.coach).toEqual({ name: 'Coach' });
+        });
+
+        it.each([
+            ['number', 42],
+            ['boolean', true],
+            ['null', null],
+            ['object', { first: 'A' }],
+        ])('rejects a %s coach name', (received, name) => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        lineups({ away: lineupSide({ coach: { name } }) }),
+                        ENDPOINT,
+                    ),
+                'data.away.coach.name',
+                `must be a string (received ${received})`,
+            );
+        });
+
+        it('rejects a coach without a name', () => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        lineups({ home: lineupSide({ coach: {} }) }),
+                        ENDPOINT,
+                    ),
+                'data.home.coach.name',
+                'must be a string (received missing)',
+            );
+        });
+
+        it.each([
+            ['missing', undefined],
+            ['string', 'Coach'],
+            ['array', [{ name: 'Coach' }]],
+        ])('rejects a %s coach', (received, coach) => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        lineups({ home: lineupSide({ coach }) }),
+                        ENDPOINT,
+                    ),
+                'data.home.coach',
+                `must be an object (received ${received})`,
+            );
+        });
+
+        it('still rejects a blank formation', () => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        lineups({ home: lineupSide({ formation: ' ' }) }),
+                        ENDPOINT,
+                    ),
+                'data.home.formation',
+                'must be a non-empty string (received blank string)',
+            );
+        });
+    });
+
     it('rejects a missing subs array', () => {
         expectFieldError(
             () =>
