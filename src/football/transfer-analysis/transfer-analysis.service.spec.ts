@@ -776,10 +776,14 @@ describe('TransferAnalysisService', () => {
         analyse(CLUB_STEPS, 'Here is my analysis: strikers.'),
       ).rejects.toBeInstanceOf(InvalidTransferAnalysisDraftError);
       await expect(
-        analyse(CLUB_STEPS, {
-          ...draft([]),
-          candidates: [{ ...proposal('p_archer', 'A'), score: 99 }],
-        } as TransferAnalysisDraft),
+        // Sent as raw model text: the extra field makes it no valid draft.
+        analyse(
+          CLUB_STEPS,
+          JSON.stringify({
+            ...draft([]),
+            candidates: [{ ...proposal('p_archer', 'A'), score: 99 }],
+          }),
+        ),
       ).rejects.toBeInstanceOf(InvalidTransferAnalysisDraftError);
       // Two club calls and one answer per analysis, and nothing more.
       expect(complete).toHaveBeenCalledTimes(6);

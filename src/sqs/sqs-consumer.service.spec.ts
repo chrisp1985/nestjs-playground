@@ -65,12 +65,18 @@ describe('SqsConsumerService', () => {
         return new Promise((_, reject) => {
             const signal = options?.abortSignal;
 
-            if (signal?.aborted) {
+            // The consumer passes its AbortController signal: the platform type.
+            if (!(signal instanceof AbortSignal)) {
+            reject(new Error('Expected a platform AbortSignal'));
+            return;
+            }
+
+            if (signal.aborted) {
             reject(new Error('Polling aborted'));
             return;
             }
 
-            signal?.addEventListener(
+            signal.addEventListener(
             'abort',
             () => reject(new Error('Polling aborted')),
             { once: true },
@@ -175,12 +181,18 @@ describe('SqsConsumerService', () => {
         return new Promise((_, reject) => {
             const signal = options?.abortSignal;
 
-            if (signal?.aborted) {
+            // The consumer passes its AbortController signal: the platform type.
+            if (!(signal instanceof AbortSignal)) {
+            reject(new Error('Expected a platform AbortSignal'));
+            return;
+            }
+
+            if (signal.aborted) {
             reject(new Error('Polling aborted'));
             return;
             }
 
-            signal?.addEventListener(
+            signal.addEventListener(
             'abort',
             () => reject(new Error('Polling aborted')),
             { once: true },
