@@ -1,11 +1,15 @@
 import { Module } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { AgentModule } from '../../agent/agent.module.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import {
   DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
   TRANSFER_ANALYSIS_EXECUTION_LIMITS,
 } from './transfer-analysis.limits.js';
-import { TransferAnalysisService } from './transfer-analysis.service.js';
+import {
+  TRANSFER_ANALYSIS_STRUCTURED_OUTPUT,
+  TransferAnalysisService,
+} from './transfer-analysis.service.js';
 
 /**
  * The transfer analysis workflow. Separate from both football modules so that
@@ -25,7 +29,20 @@ import { TransferAnalysisService } from './transfer-analysis.service.js';
       provide: TRANSFER_ANALYSIS_EXECUTION_LIMITS,
       useValue: DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
     },
+    {
+      provide: TRANSFER_ANALYSIS_STRUCTURED_OUTPUT,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): boolean =>
+        structuredOutputEnabled(
+          config.get<unknown>('TRANSFER_ANALYSIS_STRUCTURED_OUTPUT'),
+        ),
+    },
   ],
   exports: [TransferAnalysisService],
 })
 export class TransferAnalysisModule {}
+
+/** On unless explicitly false: Joi converts the variable, a raw read does not. */
+export function structuredOutputEnabled(value: unknown): boolean {
+  return value !== false && String(value).trim().toLowerCase() !== 'false';
+}

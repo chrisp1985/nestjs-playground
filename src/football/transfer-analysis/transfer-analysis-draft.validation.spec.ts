@@ -368,6 +368,49 @@ describe('parseTransferAnalysisDraft', () => {
       ).toEqual([`candidates must contain from 0 to ${limit} entries`]);
     });
 
+    it('rejects an oversized draft across several positions, without truncating it', () => {
+      // 4 recommendations across centre-back and striker allow 8 in total,
+      // not 8 per position.
+      const request: DraftCriteria = {
+        recommendationCount: 4,
+        positions: ['centre_back', 'striker'],
+      };
+      const strikers = Array.from({ length: 5 }, (_, index) =>
+        candidate(`p_st_${index}`, {
+          role: { position: 'striker', description: 'Leads the line.' },
+        }),
+      );
+      const squadNeeds = [
+        ...validDraft().squadNeeds,
+        {
+          ...validDraft().squadNeeds[0],
+          position: 'striker' as const,
+          evidence: [
+            { kind: 'position_usage' as const, position: 'striker' as const },
+          ],
+        },
+      ];
+
+      expect(
+        parseTransferAnalysisDraft(
+          validDraft({
+            squadNeeds,
+            candidates: [...candidates(3), ...strikers],
+          }),
+          request,
+        ).candidates,
+      ).toHaveLength(8);
+      expect(
+        issuesOf(
+          validDraft({
+            squadNeeds,
+            candidates: [...candidates(4), ...strikers],
+          }),
+          request,
+        ),
+      ).toEqual(['candidates must contain from 0 to 8 entries']);
+    });
+
     it('requires a shortfall reason below the requested count', () => {
       expect(issuesOf(validDraft({ candidates: candidates(1) }))).toEqual([
         'shortfallReason must explain why only 1 candidates are proposed for 2 requested recommendations',

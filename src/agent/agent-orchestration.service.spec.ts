@@ -908,4 +908,106 @@ describe('AgentOrchestrationService', () => {
             );
         });
     });
+    describe('structured output', () => {
+        const outputSchema = {
+            type: 'object',
+            properties: { verdict: { type: 'string' } },
+            required: ['verdict'],
+            additionalProperties: false,
+        };
+
+        it('sends no output schema when the run sets none', async () => {
+            const { service, complete } = setup();
+
+            complete.mockResolvedValueOnce(textResponse('Done'));
+
+            await service.run(defaultOptions);
+
+            expect(complete.mock.calls[0][0]).not.toHaveProperty(
+                'outputSchema',
+            );
+        });
+
+        it('sends the schema on every call, keeps the tool loop and returns the structured answer', async () => {
+            const { service, complete, playerTool } = setup();
+
+            playerTool.execute.mockResolvedValue({
+                playerId: 'ACA-001',
+                rating: 88,
+            });
+            complete
+                .mockResolvedValueOnce(
+                    toolResponse(
+                        'toolu_player',
+                        'get_academy_player',
+                        { playerId: 'ACA-001' },
+                    ),
+                )
+                .mockResolvedValueOnce(textResponse('{"verdict":"promote"}'));
+
+            const events: AgentEvent[] = [];
+            const result = await service.run(
+                { ...defaultOptions, outputSchema },
+                (event) => {
+                    events.push(event);
+                },
+            );
+
+            expect(complete).toHaveBeenCalledTimes(2);
+
+            for (const [request] of complete.mock.calls) {
+                expect(request.outputSchema).toBe(outputSchema);
+                expect(request.tools.map((tool) => tool.name)).toEqual([
+                    'get_academy_player',
+                    'search_academy_policies',
+                ]);
+            }
+
+            expect(playerTool.execute).toHaveBeenCalledWith({
+                playerId: 'ACA-001',
+            });
+            expect(result.response).toBe('{"verdict":"promote"}');
+            expect(result.successfulTools).toHaveLength(1);
+            expect(result.usage).toMatchObject({
+                llmCalls: 2,
+                toolCalls: 1,
+                inputTokens: 200,
+                outputTokens: 100,
+            });
+            expect(events.map((event) => event.type)).toEqual([
+                'agent_started',
+                'llm_call_started',
+                'llm_call_completed',
+                'tool_requested',
+                'tool_started',
+                'tool_completed',
+                'llm_call_started',
+                'llm_call_completed',
+                'agent_completed',
+            ]);
+        });
+
+        it.each(['refusal', 'max_tokens'] as const)(
+            'fails on a %s stop reason without returning partial output',
+            async (stopReason) => {
+                const { service, complete } = setup();
+
+                complete.mockResolvedValueOnce(
+                    createResponse(
+                        [{ type: 'text', text: '{"verd', citations: null }],
+                        stopReason,
+                    ),
+                );
+
+                const events: AgentEvent[] = [];
+
+                await expect(
+                    service.run({ ...defaultOptions, outputSchema }, (event) => {
+                        events.push(event);
+                    }),
+                ).rejects.toThrow(`Unexpected stop reason: ${stopReason}`);
+                expect(events.at(-1)).toMatchObject({ type: 'agent_failed' });
+            },
+        );
+    });
 });

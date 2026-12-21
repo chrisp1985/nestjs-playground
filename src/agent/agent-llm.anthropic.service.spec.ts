@@ -152,6 +152,79 @@ describe('AnthropicAgentLlmService', () => {
         expect(create.mock.calls[1][1]).toMatchObject({ timeout: 120_000 });
     });
 
+    describe('structured output', () => {
+        const outputSchema = {
+            type: 'object',
+            properties: { verdict: { type: 'string' } },
+            required: ['verdict'],
+            additionalProperties: false,
+        };
+
+        const completed = {
+            content: [{ type: 'text', text: '{"verdict":"promote"}' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 10, output_tokens: 5 },
+        };
+
+        it('sends no output format unless the request sets one', async () => {
+            create.mockResolvedValue(completed);
+
+            await service.complete(request);
+
+            expect(create.mock.calls[0][0]).not.toHaveProperty(
+                'output_config',
+            );
+        });
+
+        it('sends the schema as output_config.format, alongside the tools', async () => {
+            create.mockResolvedValue(completed);
+
+            const result = await service.complete({
+                ...request,
+                outputSchema,
+            });
+
+            expect(create).toHaveBeenCalledWith(
+                {
+                    model: 'test-model',
+                    max_tokens: 2048,
+                    system: request.systemPrompt,
+                    messages: request.messages,
+                    tools: request.tools,
+                    tool_choice: {
+                        type: 'auto',
+                        disable_parallel_tool_use: true,
+                    },
+                    output_config: {
+                        format: {
+                            type: 'json_schema',
+                            schema: outputSchema,
+                        },
+                    },
+                },
+                { signal: undefined },
+            );
+            expect(result).toEqual(completed);
+        });
+
+        it.each(['refusal', 'max_tokens'])(
+            'returns a %s stop reason unchanged, for the caller to reject',
+            async (stopReason) => {
+                const response = {
+                    content: [{ type: 'text', text: '{"verd' }],
+                    stop_reason: stopReason,
+                    usage: { input_tokens: 10, output_tokens: 5 },
+                };
+
+                create.mockResolvedValue(response);
+
+                await expect(
+                    service.complete({ ...request, outputSchema }),
+                ).resolves.toEqual(response);
+            },
+        );
+    });
+
     it('propagates API failures', async () => {
         create.mockRejectedValue(
             new Error('Anthropic unavailable'),

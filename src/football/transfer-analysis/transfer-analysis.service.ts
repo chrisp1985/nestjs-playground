@@ -1,14 +1,17 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { AgentOrchestrationService } from '../../agent/agent-orchestration.service.js';
 import { TRANSFER_ASSESSMENT_TOOLS } from '../../agent/agent-tool-sets.js';
 import type { AgentEventHandler } from '../../agent/types/agent-event.type.js';
 import type { AgentRunUsage } from '../../agent/types/agent-run.type.js';
-import { TRANSFER_ANALYSIS_SYSTEM_PROMPT } from './prompts/transfer-analysis.prompt.js';
+import {
+  TRANSFER_ANALYSIS_SYSTEM_PROMPT,
+  transferAnalysisUserPrompt,
+} from './prompts/transfer-analysis.prompt.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
+import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { decodeTransferAnalysisDraft } from './transfer-analysis-draft.validation.js';
 import { assembleTransferAnalysis } from './transfer-analysis.assembly.js';
 import type {
-  TransferAnalysisCriteria,
   TransferAnalysisRequest,
   TransferAnalysisResult,
 } from './transfer-analysis.dto.js';
@@ -23,6 +26,15 @@ import {
   validateTransferAnalysisRequest,
 } from './transfer-analysis.validation.js';
 
+/**
+ * Injection token: whether the agent's final answer is constrained to
+ * TRANSFER_ANALYSIS_DRAFT_SCHEMA with Anthropic structured outputs. On unless
+ * set to false; a switch in case the provider rejects the schema.
+ */
+export const TRANSFER_ANALYSIS_STRUCTURED_OUTPUT = Symbol(
+  'TRANSFER_ANALYSIS_STRUCTURED_OUTPUT',
+);
+
 export interface TransferAnalysisRun {
   result: TransferAnalysisResult;
   usage: AgentRunUsage;
@@ -35,6 +47,10 @@ export interface TransferAnalysisRun {
  *
  *   request -> agent run -> draft (structure checked) -> evidence verified
  *           -> candidates scored and ranked -> result (validated)
+ *
+ * The draft is requested as structured output (see
+ * transfer-analysis-draft.schema.ts), which makes a malformed draft unlikely
+ * but is no guarantee: it is validated and verified the same either way.
  *
  * Too little football evidence gives a result with the outcome
  * `insufficient_evidence`. Everything else that prevents a trustworthy report
@@ -51,6 +67,9 @@ export class TransferAnalysisService {
     private readonly scoring: Pick<SuitabilityScoringService, 'score'>,
     @Inject(TRANSFER_ANALYSIS_EXECUTION_LIMITS)
     private readonly limits: TransferAnalysisExecutionLimits,
+    @Optional()
+    @Inject(TRANSFER_ANALYSIS_STRUCTURED_OUTPUT)
+    private readonly structuredOutput: boolean = true,
   ) {
     validateExecutionLimits(limits);
   }
@@ -64,9 +83,15 @@ export class TransferAnalysisService {
     const run = await this.agent.run(
       {
         systemPrompt: TRANSFER_ANALYSIS_SYSTEM_PROMPT,
-        userPrompt: userPrompt(criteria, toolCallBudget(this.limits)),
+        userPrompt: transferAnalysisUserPrompt(
+          criteria,
+          toolCallBudget(this.limits),
+        ),
         allowedTools: TRANSFER_ASSESSMENT_TOOLS,
         ...this.limits,
+        ...(this.structuredOutput !== false && {
+          outputSchema: TRANSFER_ANALYSIS_DRAFT_SCHEMA,
+        }),
       },
       onEvent,
     );
@@ -80,17 +105,4 @@ export class TransferAnalysisService {
 
     return { result: parseTransferAnalysisResult(result), usage: run.usage };
   }
-}
-
-/** JSON, so that no request value can be read as part of the instructions. */
-function userPrompt(
-  criteria: TransferAnalysisCriteria,
-  budget: number,
-): string {
-  return [
-    'Criteria:',
-    JSON.stringify(criteria, null, 1),
-    '',
-    `Tool call budget: ${budget}`,
-  ].join('\n');
 }

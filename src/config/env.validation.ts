@@ -18,10 +18,12 @@ export const envValidationSchema = Joi.object({
     .default('http://localhost:5173'),
   DOCUMENT_INGESTION_QUEUE_URL: Joi.string()
     .uri({ scheme: ['https'] })
-    .required(),  
+    .required(),
   AGENT_EXECUTION_QUEUE_URL: Joi.string()
     .uri({ scheme: ['https'] })
-    .required(),    
+    .required(),
+  // Anthropic structured outputs for the transfer analysis draft.
+  TRANSFER_ANALYSIS_STRUCTURED_OUTPUT: Joi.boolean().default(true),
 });
 
 // Standalone football ingestion needs the database and PitchAPI only, not the

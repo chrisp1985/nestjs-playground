@@ -2,13 +2,19 @@ import { FOOTBALL_TOOL_NAMES } from '../../../agent/tools/football/football-tool
 import { UNSUPPORTED_POSITIONS } from '../scoring/suitability-profiles.js';
 import {
   DRAFT_CANDIDATE_LIMITS,
+  draftCandidateLimit,
   type TransferAnalysisDraft,
 } from '../transfer-analysis-draft.dto.js';
-import { ASSESSMENT_STATUSES, PRIORITIES } from '../transfer-analysis.dto.js';
+import {
+  ASSESSMENT_STATUSES,
+  PRIORITIES,
+  type TransferAnalysisCriteria,
+} from '../transfer-analysis.dto.js';
 
 /*
- * System prompt of the transfer analysis agent. The user message must carry
- * the validated TransferAnalysisCriteria as JSON.
+ * System prompt of the transfer analysis agent. The user message, built by
+ * transferAnalysisUserPrompt, carries the validated TransferAnalysisCriteria
+ * as JSON, the maximum draft candidate count and the tool call budget.
  *
  * The LLM returns a TransferAnalysisDraft, not a TransferAnalysisResult: see
  * transfer-analysis-draft.dto.ts for who produces which field. Metric ids,
@@ -118,8 +124,8 @@ corresponding tool argument):
   search. Candidates found only with other leagues cannot be used. Keep their
   detailed statistics to these leagues too, one league per call.
 - positions: identify needs and propose candidates only in these positions.
-- recommendationCount: how many final recommendations are wanted. Propose at
-  most ${LIMITS.perRequestedRecommendation} times as many candidates, and never more than ${LIMITS.maxCandidates}. They are
+- recommendationCount: how many final recommendations are wanted, in total
+  across all requested positions. Propose at most ${LIMITS.perRequestedRecommendation} times as many candidates, and never more than ${LIMITS.maxCandidates}. They are
   proposals for scoring, which may reject some: a limit, not a quota.
 Never widen the criteria, even when they yield too little evidence.
 
@@ -173,6 +179,14 @@ evidence standard. When evidence is insufficient, propose fewer candidates, or
 none. Never pad the list. If you propose fewer than recommendationCount,
 explain why in shortfallReason. List unavailable evidence in missingEvidence.
 
+The user message states the maximum candidate count. It is one global limit
+on the whole candidates list: all requested positions combined, reserves
+included. It is not a limit per position. Several positions share it, so
+divide it between them. A draft with more candidates is rejected as a whole
+and fails the analysis. Before you return your final draft, count every entry
+in candidates and, if the total exceeds the maximum, keep only the
+best-evidenced ones.
+
 Finish with only a JSON object of this shape, without Markdown fences or
 other text. The values are illustrative:
 ${JSON.stringify(OUTPUT_SHAPE, null, 1)}
@@ -219,3 +233,32 @@ Output rules:
 - Keep each text to one to three sentences, and each list except candidates
   to at most ten entries.
 `;
+
+/**
+ * The user message of a run. The criteria go in as JSON, so that no request
+ * value can be read as part of the instructions; the candidate limit is
+ * stated as a number, so the LLM need not derive it.
+ */
+export function transferAnalysisUserPrompt(
+  criteria: TransferAnalysisCriteria,
+  toolCallBudget: number,
+): string {
+  const positions = criteria.positions?.length ?? 0;
+  const scope =
+    positions > 1
+      ? `all ${positions} requested positions combined`
+      : positions === 1
+        ? 'the requested position'
+        : 'all positions combined';
+
+  return [
+    'Criteria:',
+    JSON.stringify(criteria, null, 1),
+    '',
+    `Maximum candidates: ${draftCandidateLimit(criteria.recommendationCount)}` +
+      ` in total, across ${scope}, reserves included. This is not a` +
+      ' per-position limit. Count the candidates list before returning it.',
+    '',
+    `Tool call budget: ${toolCallBudget}`,
+  ].join('\n');
+}

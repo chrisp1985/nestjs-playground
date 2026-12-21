@@ -112,6 +112,10 @@ export class AgentOrchestrationService {
                             ...(options.llmCallTimeoutMs !== undefined && {
                                 timeoutMs: options.llmCallTimeoutMs,
                             }),
+                            // On every call: any of them may be the answer.
+                            ...(options.outputSchema !== undefined && {
+                                outputSchema: options.outputSchema,
+                            }),
                         },
                         signal,
                     );

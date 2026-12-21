@@ -19,7 +19,18 @@ export type AgentRunOptions = {
      * workflow with a long final answer needs more than the default.
      */
     llmCallTimeoutMs?: number;
+    /**
+     * JSON Schema the final answer must follow, sent as a structured output
+     * format; omit for free text. It shapes only the final text answer, not
+     * tool calls, and must use only the JSON Schema features the provider
+     * supports. The answer still needs the workflow's own validation: a
+     * truncated or refused response is not schema-checked.
+     */
+    outputSchema?: AgentOutputSchema;
 };
+
+/** A JSON Schema object, as the provider accepts it. */
+export type AgentOutputSchema = Readonly<Record<string, unknown>>;
 
 export type AgentRunUsage = {
     llmCalls: number;

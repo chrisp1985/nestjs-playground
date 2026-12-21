@@ -1,4 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk';
+import type { AgentOutputSchema } from './types/agent-run.type.js';
 
 export type AgentLlmRequest = {
     systemPrompt: string;
@@ -7,6 +8,8 @@ export type AgentLlmRequest = {
     maxOutputTokens: number;
     /** Overrides the client's default timeout for this call. */
     timeoutMs?: number;
+    /** Constrains the final text answer; see AgentRunOptions.outputSchema. */
+    outputSchema?: AgentOutputSchema;
 };
 
 export type AgentLlmResponse = Pick<

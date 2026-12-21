@@ -43,6 +43,7 @@ import type {
   DraftCandidate,
   TransferAnalysisDraft,
 } from './transfer-analysis-draft.dto.js';
+import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { InvalidTransferAnalysisDraftError } from './transfer-analysis-draft.validation.js';
 import type { TransferAnalysisRequest } from './transfer-analysis.dto.js';
 import { TransferAnalysisFailedError } from './transfer-analysis.errors.js';
@@ -435,7 +436,9 @@ function draft(
   };
 }
 
-function setup(options: { pool?: PoolPlayer[] } = {}) {
+function setup(
+  options: { pool?: PoolPlayer[]; structuredOutput?: boolean } = {},
+) {
   const tacticalRepository = {
     loadEvidence: vi.fn<TeamTacticalRepository['loadEvidence']>(
       async ({ clubId }) => (clubId === HOME ? tacticalEvidence() : null),
@@ -535,6 +538,9 @@ function setup(options: { pool?: PoolPlayer[] } = {}) {
     agent,
     scoring,
     DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
+    ...(options.structuredOutput === undefined
+      ? []
+      : [options.structuredOutput]),
   );
 
   async function analyse(
@@ -623,6 +629,9 @@ describe('TransferAnalysisService', () => {
           positions: ['striker'],
         },
       );
+      expect(options.userPrompt).toContain(
+        'Maximum candidates: 4 in total, across the requested position, reserves included.',
+      );
       expect(options.userPrompt).toContain('Tool call budget: 23');
       expect(new Set(requests[0].tools.map((tool) => tool.name))).toEqual(
         new Set(TRANSFER_ASSESSMENT_TOOLS),
@@ -631,6 +640,70 @@ describe('TransferAnalysisService', () => {
         maxOutputTokens: 16_000,
         timeoutMs: 150_000,
       });
+    });
+
+    it('requests the draft schema as structured output on every LLM call', async () => {
+      const { analyse, run, requests } = setup();
+
+      const { result } = await analyse(
+        [...CLUB_STEPS, search()],
+        draft([
+          proposal('p_archer', 'Alex Archer'),
+          proposal('p_brook', 'Ben Brook'),
+        ]),
+      );
+
+      expect(run.mock.calls[0][0].outputSchema).toBe(
+        TRANSFER_ANALYSIS_DRAFT_SCHEMA,
+      );
+      // Two club tools, one search, then the structured final answer.
+      expect(requests).toHaveLength(4);
+
+      for (const request of requests) {
+        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
+        expect(new Set(request.tools.map((tool) => tool.name))).toEqual(
+          new Set(TRANSFER_ASSESSMENT_TOOLS),
+        );
+      }
+
+      // The structured draft is still verified, scored and ranked.
+      expect(result.recommendations.map((item) => item.rank)).toEqual([1, 2]);
+    });
+
+    it('sends no output schema when structured output is turned off', async () => {
+      const { analyse, run, requests } = setup({ structuredOutput: false });
+
+      await analyse(
+        [...CLUB_STEPS, search()],
+        draft([
+          proposal('p_archer', 'Alex Archer'),
+          proposal('p_brook', 'Ben Brook'),
+        ]),
+      );
+
+      expect(run.mock.calls[0][0]).not.toHaveProperty('outputSchema');
+
+      for (const request of requests) {
+        expect(request).not.toHaveProperty('outputSchema');
+      }
+    });
+
+    it('rejects a draft with unsupported fields if one still arrives', async () => {
+      const { analyse } = setup();
+      const output = draft([proposal('p_archer', 'Alex Archer')]);
+
+      (output.squadNeeds[0] as unknown as Record<string, unknown>).search = {
+        sort: 'goals.per90',
+      };
+
+      const error = await analyse([...CLUB_STEPS, search()], output).catch(
+        (caught: unknown) => caught,
+      );
+
+      expect(error).toBeInstanceOf(InvalidTransferAnalysisDraftError);
+      expect((error as InvalidTransferAnalysisDraftError).issues).toContain(
+        'squadNeeds[0] has unsupported fields: search',
+      );
     });
 
     it('rejects malformed model output without repairing it', async () => {

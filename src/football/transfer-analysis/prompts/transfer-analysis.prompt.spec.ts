@@ -9,14 +9,19 @@ import type { TransferCandidateService } from '../../recruitment/transfer-candid
 import { UNSUPPORTED_POSITIONS } from '../scoring/suitability-profiles.js';
 import {
   DRAFT_CANDIDATE_LIMITS,
+  draftCandidateLimit,
   type TransferAnalysisDraft,
 } from '../transfer-analysis-draft.dto.js';
+import type { TransferAnalysisCriteria } from '../transfer-analysis.dto.js';
 import { parseTransferAnalysisDraft } from '../transfer-analysis-draft.validation.js';
 import {
   teamMetricMethod,
   validateTransferAnalysisRequest,
 } from '../transfer-analysis.validation.js';
-import { TRANSFER_ANALYSIS_SYSTEM_PROMPT as PROMPT } from './transfer-analysis.prompt.js';
+import {
+  TRANSFER_ANALYSIS_SYSTEM_PROMPT as PROMPT,
+  transferAnalysisUserPrompt,
+} from './transfer-analysis.prompt.js';
 
 /** The example drafts, read back from the prompt text as the LLM sees them. */
 function exampleDrafts(): TransferAnalysisDraft[] {
@@ -98,6 +103,23 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
 
     expect(PROMPT.replace(/\s+/g, ' ')).toContain(
       `at most ${perRequestedRecommendation} times as many candidates, and never more than ${maxCandidates}.`,
+    );
+  });
+
+  it('states that the candidate limit is global, not per position', () => {
+    const text = PROMPT.replace(/\s+/g, ' ');
+
+    expect(text).toContain(
+      'recommendationCount: how many final recommendations are wanted, in total across all requested positions.',
+    );
+    expect(text).toContain(
+      'The user message states the maximum candidate count. It is one global limit on the whole candidates list: all requested positions combined, reserves included. It is not a limit per position.',
+    );
+  });
+
+  it('asks for the candidate count to be checked before returning', () => {
+    expect(PROMPT.replace(/\s+/g, ' ')).toContain(
+      'Before you return your final draft, count every entry in candidates',
     );
   });
 
@@ -274,4 +296,91 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
       }
     });
   });
+});
+
+describe('transferAnalysisUserPrompt', () => {
+  const BASE: TransferAnalysisCriteria = {
+    clubId: 'club-1',
+    season: '2026/2027',
+    leagueId: null,
+    recruitmentLeagueIds: null,
+    recommendationCount: 4,
+    positions: null,
+  };
+
+  function maximumLine(prompt: string): string {
+    const line = prompt
+      .split('\n')
+      .find((item) => item.startsWith('Maximum candidates: '));
+
+    expect(line).toBeDefined();
+    return line!;
+  }
+
+  it('carries the criteria as JSON and the tool call budget', () => {
+    const criteria = { ...BASE, positions: ['striker' as const] };
+    const prompt = transferAnalysisUserPrompt(criteria, 23);
+
+    expect(JSON.parse(prompt.split('\n\n')[0].slice(10))).toEqual(criteria);
+    expect(prompt.split('\n').at(-1)).toBe('Tool call budget: 23');
+    expect(prompt).not.toMatch(/undefined|NaN|\[object Object\]/);
+  });
+
+  it('states the limit for a single requested position', () => {
+    const line = maximumLine(
+      transferAnalysisUserPrompt(
+        { ...BASE, recommendationCount: 3, positions: ['centre_back'] },
+        10,
+      ),
+    );
+
+    expect(line).toBe(
+      'Maximum candidates: 6 in total, across the requested position, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
+    );
+  });
+
+  it('states one combined limit for several requested positions', () => {
+    // The reported failure: 4 recommendations across two positions.
+    const line = maximumLine(
+      transferAnalysisUserPrompt(
+        { ...BASE, positions: ['centre_back', 'striker'] },
+        10,
+      ),
+    );
+
+    expect(draftCandidateLimit(4)).toBe(8);
+    expect(line).toBe(
+      'Maximum candidates: 8 in total, across all 2 requested positions combined, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
+    );
+  });
+
+  it('states the limit for unrestricted positions', () => {
+    const line = maximumLine(transferAnalysisUserPrompt(BASE, 10));
+
+    expect(line).toBe(
+      'Maximum candidates: 8 in total, across all positions combined, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
+    );
+  });
+
+  it.each([1, 3, 10, 15])(
+    'uses draftCandidateLimit for %i recommendations',
+    (recommendationCount) => {
+      const line = maximumLine(
+        transferAnalysisUserPrompt(
+          {
+            ...BASE,
+            recommendationCount,
+            positions: ['centre_back', 'striker'],
+          },
+          10,
+        ),
+      );
+
+      expect(line).toMatch(
+        new RegExp(
+          `^Maximum candidates: ${draftCandidateLimit(recommendationCount)} in total,`,
+        ),
+      );
+    },
+  );
 });

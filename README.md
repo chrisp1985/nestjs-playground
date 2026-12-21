@@ -560,11 +560,12 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `LLM_PROVIDER`           | no                               | `fake`                  | `fake` or `anthropic`                                                             |
 | `ANTHROPIC_API_KEY`      | when `LLM_PROVIDER=anthropic`    |                         | Anthropic API key                                                                 |
 | `ANTHROPIC_MODEL`        | when `LLM_PROVIDER=anthropic`    |                         | Claude model ID, e.g. `claude-sonnet-5-5`                                         |
+| `TRANSFER_ANALYSIS_STRUCTURED_OUTPUT` | no                  | `true`                  | Constrain the transfer analysis draft to its JSON Schema (Anthropic structured outputs); `false` turns it off |
 | `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
 | `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |
 
-Only the first seven are in the Joi schema so far. The SQS, LLM and embedding ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. `.env.example` sets `LLM_PROVIDER=anthropic` and `EMBEDDING_PROVIDER=voyage`, so change those to `fake` if you don't have the keys. The embedding settings are now read at startup, since `ScoutingModule` pulls in `DocumentsModule` and `EmbeddingModule`. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
+Only the first seven, and `TRANSFER_ANALYSIS_STRUCTURED_OUTPUT`, are in the Joi schema so far. The SQS, LLM and embedding ones are read with `getOrThrow`, so the app still won't start without them, but the error is less helpful. `.env.example` sets `LLM_PROVIDER=anthropic` and `EMBEDDING_PROVIDER=voyage`, so change those to `fake` if you don't have the keys. The embedding settings are now read at startup, since `ScoutingModule` pulls in `DocumentsModule` and `EmbeddingModule`. AWS credentials are picked up the usual way (environment variables, `~/.aws`, or an instance role).
 
 **Local development:** copy `.env.example` to `.env`. Its values match `docker-compose.yml`. `.env` is gitignored, and anything set in the real environment overrides it.
 
