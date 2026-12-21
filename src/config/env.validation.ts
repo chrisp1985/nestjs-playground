@@ -24,6 +24,9 @@ export const envValidationSchema = Joi.object({
     .required(),
   // Anthropic structured outputs for the transfer analysis draft.
   TRANSFER_ANALYSIS_STRUCTURED_OUTPUT: Joi.boolean().default(true),
+  // Anthropic automatic prompt caching (5-minute lifetime) for the transfer
+  // analysis agent's LLM calls.
+  TRANSFER_ANALYSIS_PROMPT_CACHING: Joi.boolean().default(true),
 });
 
 // Standalone football ingestion needs the database and PitchAPI only, not the

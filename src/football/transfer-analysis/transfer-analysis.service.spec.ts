@@ -54,7 +54,10 @@ import {
   toolCallBudget,
   validateExecutionLimits,
 } from './transfer-analysis.limits.js';
-import { TransferAnalysisService } from './transfer-analysis.service.js';
+import {
+  TRANSFER_ANALYSIS_PROMPT_CACHE,
+  TransferAnalysisService,
+} from './transfer-analysis.service.js';
 import {
   InvalidTransferAnalysisRequestError,
   parseTransferAnalysisResult,
@@ -437,7 +440,11 @@ function draft(
 }
 
 function setup(
-  options: { pool?: PoolPlayer[]; structuredOutput?: boolean } = {},
+  options: {
+    pool?: PoolPlayer[];
+    structuredOutput?: boolean;
+    promptCaching?: boolean;
+  } = {},
 ) {
   const tacticalRepository = {
     loadEvidence: vi.fn<TeamTacticalRepository['loadEvidence']>(
@@ -538,9 +545,8 @@ function setup(
     agent,
     scoring,
     DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
-    ...(options.structuredOutput === undefined
-      ? []
-      : [options.structuredOutput]),
+    options.structuredOutput,
+    options.promptCaching,
   );
 
   async function analyse(
@@ -685,6 +691,63 @@ describe('TransferAnalysisService', () => {
 
       for (const request of requests) {
         expect(request).not.toHaveProperty('outputSchema');
+      }
+    });
+
+    it('uses five-minute automatic prompt caching on every LLM call by default', async () => {
+      const { analyse, run, requests } = setup();
+
+      const { result, usage } = await analyse(
+        [...CLUB_STEPS, search()],
+        draft([
+          proposal('p_archer', 'Alex Archer'),
+          proposal('p_brook', 'Ben Brook'),
+        ]),
+      );
+
+      expect(run.mock.calls[0][0].promptCaching).toEqual({
+        type: 'automatic',
+        ttl: '5m',
+      });
+      expect(requests).toHaveLength(4);
+
+      for (const request of requests) {
+        expect(request.promptCaching).toBe(TRANSFER_ANALYSIS_PROMPT_CACHE);
+        // Structured output is unaffected.
+        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
+      }
+
+      // Each call resends the whole conversation so far.
+      expect(requests.map((request) => request.messages.length)).toEqual([
+        1, 3, 5, 7,
+      ]);
+      expect(result.recommendations.map((item) => item.rank)).toEqual([1, 2]);
+      expect(usage).toMatchObject({
+        llmCalls: 4,
+        inputTokens: 400,
+        uncachedInputTokens: 400,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        outputTokens: 40,
+      });
+    });
+
+    it('sends no prompt caching when it is turned off', async () => {
+      const { analyse, run, requests } = setup({ promptCaching: false });
+
+      await analyse(
+        [...CLUB_STEPS, search()],
+        draft([
+          proposal('p_archer', 'Alex Archer'),
+          proposal('p_brook', 'Ben Brook'),
+        ]),
+      );
+
+      expect(run.mock.calls[0][0]).not.toHaveProperty('promptCaching');
+
+      for (const request of requests) {
+        expect(request).not.toHaveProperty('promptCaching');
+        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
       }
     });
 

@@ -1010,4 +1010,180 @@ describe('AgentOrchestrationService', () => {
             },
         );
     });
+
+    describe('prompt caching', () => {
+        const promptCaching = { type: 'automatic', ttl: '5m' } as const;
+
+        function cachedResponse(
+            response: AgentLlmResponse,
+            usage: {
+                input_tokens: number;
+                cache_creation_input_tokens: number | null;
+                cache_read_input_tokens: number | null;
+                output_tokens: number;
+            },
+        ): AgentLlmResponse {
+            return {
+                ...response,
+                usage: usage as AgentLlmResponse['usage'],
+            };
+        }
+
+        it('sends no caching when the run sets none', async () => {
+            const { service, complete } = setup();
+
+            complete.mockResolvedValueOnce(textResponse('Done'));
+
+            await service.run(defaultOptions);
+
+            expect(complete.mock.calls[0][0]).not.toHaveProperty(
+                'promptCaching',
+            );
+        });
+
+        it('sends the caching configuration on every call and keeps the full history', async () => {
+            const { service, complete, playerTool } = setup();
+            const sent: unknown[] = [];
+
+            complete.mockImplementation(async (request) => {
+                sent.push(structuredClone(request.messages));
+
+                return sent.length === 1
+                    ? toolResponse('toolu_1', 'get_academy_player', {
+                        playerId: 'ACA-001',
+                    })
+                    : textResponse('Done');
+            });
+            playerTool.execute.mockResolvedValueOnce({ id: 'ACA-001' });
+
+            const result = await service.run({
+                ...defaultOptions,
+                promptCaching,
+            });
+
+            expect(result.response).toBe('Done');
+            expect(complete).toHaveBeenCalledTimes(2);
+
+            for (const [request] of complete.mock.calls) {
+                expect(request.promptCaching).toEqual(promptCaching);
+            }
+
+            // The second call resends the whole conversation: caching does
+            // not trim or rewrite history.
+            expect(sent[1]).toEqual([
+                { role: 'user', content: 'Assess ACA-001' },
+                {
+                    role: 'assistant',
+                    content: toolResponse('toolu_1', 'get_academy_player', {
+                        playerId: 'ACA-001',
+                    }).content,
+                },
+                {
+                    role: 'user',
+                    content: [
+                        {
+                            type: 'tool_result',
+                            tool_use_id: 'toolu_1',
+                            content: '{"id":"ACA-001"}',
+                        },
+                    ],
+                },
+            ]);
+        });
+
+        it('records cached and uncached input per call and sums it without double counting', async () => {
+            const { service, complete, playerTool } = setup();
+
+            complete
+                .mockResolvedValueOnce(
+                    cachedResponse(
+                        toolResponse('toolu_1', 'get_academy_player', {
+                            playerId: 'ACA-001',
+                        }),
+                        {
+                            input_tokens: 5,
+                            cache_creation_input_tokens: 1_000,
+                            cache_read_input_tokens: 0,
+                            output_tokens: 40,
+                        },
+                    ),
+                )
+                .mockResolvedValueOnce(
+                    cachedResponse(textResponse('Done'), {
+                        input_tokens: 20,
+                        cache_creation_input_tokens: 300,
+                        cache_read_input_tokens: 1_000,
+                        output_tokens: 60,
+                    }),
+                );
+            playerTool.execute.mockResolvedValueOnce({ id: 'ACA-001' });
+
+            const events: AgentEvent[] = [];
+            const result = await service.run(
+                { ...defaultOptions, promptCaching },
+                (event) => {
+                    events.push(event);
+                },
+            );
+
+            expect(
+                events.filter((event) => event.type === 'llm_call_completed'),
+            ).toEqual([
+                expect.objectContaining({
+                    iteration: 1,
+                    inputTokens: 1_005,
+                    uncachedInputTokens: 5,
+                    cacheCreationInputTokens: 1_000,
+                    cacheReadInputTokens: 0,
+                    outputTokens: 40,
+                }),
+                expect.objectContaining({
+                    iteration: 2,
+                    inputTokens: 1_320,
+                    uncachedInputTokens: 20,
+                    cacheCreationInputTokens: 300,
+                    cacheReadInputTokens: 1_000,
+                    outputTokens: 60,
+                }),
+            ]);
+            expect(result.usage).toEqual({
+                llmCalls: 2,
+                toolCalls: 1,
+                inputTokens: 2_325,
+                uncachedInputTokens: 25,
+                cacheCreationInputTokens: 1_300,
+                cacheReadInputTokens: 1_000,
+                outputTokens: 100,
+                durationMs: expect.any(Number),
+            });
+            expect(result.usage.inputTokens).toBe(
+                result.usage.uncachedInputTokens +
+                result.usage.cacheCreationInputTokens +
+                result.usage.cacheReadInputTokens,
+            );
+        });
+
+        it('counts absent or null cache usage as zero', async () => {
+            const { service, complete } = setup();
+
+            complete.mockResolvedValueOnce(
+                cachedResponse(textResponse('Done'), {
+                    input_tokens: 70,
+                    cache_creation_input_tokens: null,
+                    cache_read_input_tokens: null,
+                    output_tokens: 7,
+                }),
+            );
+
+            const result = await service.run(defaultOptions);
+
+            expect(result.usage).toMatchObject({
+                inputTokens: 70,
+                uncachedInputTokens: 70,
+                cacheCreationInputTokens: 0,
+                cacheReadInputTokens: 0,
+                outputTokens: 7,
+            });
+        });
+    });
 });

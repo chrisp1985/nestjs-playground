@@ -28,6 +28,14 @@ export class AnthropicAgentLlmService extends AgentLlmService {
                     type: 'auto',
                     disable_parallel_tool_use: true,
                 },
+                // Automatic caching: a top-level marker the API applies to
+                // the last cacheable block. Absent unless the run asks.
+                ...(request.promptCaching !== undefined && {
+                    cache_control: {
+                        type: 'ephemeral',
+                        ttl: request.promptCaching.ttl,
+                    },
+                }),
                 // Structured output: constrains the final text answer, not
                 // tool calls. Absent unless the run asks for it.
                 ...(request.outputSchema !== undefined && {

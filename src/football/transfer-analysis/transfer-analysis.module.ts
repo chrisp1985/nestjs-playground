@@ -7,6 +7,7 @@ import {
   TRANSFER_ANALYSIS_EXECUTION_LIMITS,
 } from './transfer-analysis.limits.js';
 import {
+  TRANSFER_ANALYSIS_PROMPT_CACHING,
   TRANSFER_ANALYSIS_STRUCTURED_OUTPUT,
   TransferAnalysisService,
 } from './transfer-analysis.service.js';
@@ -33,8 +34,16 @@ import {
       provide: TRANSFER_ANALYSIS_STRUCTURED_OUTPUT,
       inject: [ConfigService],
       useFactory: (config: ConfigService): boolean =>
-        structuredOutputEnabled(
+        enabledUnlessFalse(
           config.get<unknown>('TRANSFER_ANALYSIS_STRUCTURED_OUTPUT'),
+        ),
+    },
+    {
+      provide: TRANSFER_ANALYSIS_PROMPT_CACHING,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): boolean =>
+        enabledUnlessFalse(
+          config.get<unknown>('TRANSFER_ANALYSIS_PROMPT_CACHING'),
         ),
     },
   ],
@@ -43,6 +52,6 @@ import {
 export class TransferAnalysisModule {}
 
 /** On unless explicitly false: Joi converts the variable, a raw read does not. */
-export function structuredOutputEnabled(value: unknown): boolean {
+export function enabledUnlessFalse(value: unknown): boolean {
   return value !== false && String(value).trim().toLowerCase() !== 'false';
 }

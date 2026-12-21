@@ -225,6 +225,69 @@ describe('AnthropicAgentLlmService', () => {
         );
     });
 
+    describe('prompt caching', () => {
+        const completed = {
+            content: [{ type: 'text', text: 'Done' }],
+            stop_reason: 'end_turn',
+            usage: {
+                input_tokens: 10,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 900,
+                output_tokens: 5,
+            },
+        };
+
+        it('sends no cache control unless the request asks for caching', async () => {
+            create.mockResolvedValue(completed);
+
+            await service.complete(request);
+
+            expect(create.mock.calls[0][0]).not.toHaveProperty(
+                'cache_control',
+            );
+        });
+
+        it('sends top-level automatic caching with a five-minute lifetime', async () => {
+            create.mockResolvedValue(completed);
+
+            const outputSchema = { type: 'object' };
+            const result = await service.complete({
+                ...request,
+                outputSchema,
+                promptCaching: { type: 'automatic', ttl: '5m' },
+            });
+
+            expect(create).toHaveBeenCalledWith(
+                {
+                    model: 'test-model',
+                    max_tokens: 2048,
+                    system: request.systemPrompt,
+                    messages: request.messages,
+                    tools: request.tools,
+                    tool_choice: {
+                        type: 'auto',
+                        disable_parallel_tool_use: true,
+                    },
+                    cache_control: { type: 'ephemeral', ttl: '5m' },
+                    output_config: {
+                        format: {
+                            type: 'json_schema',
+                            schema: outputSchema,
+                        },
+                    },
+                },
+                { signal: undefined },
+            );
+            // Messages, system prompt and tools are sent untouched: no
+            // block-level markers are added to them.
+            expect(JSON.stringify(create.mock.calls[0][0].messages)).not.toContain(
+                'cache_control',
+            );
+            // The provider's usage, cache counts included, is passed on.
+            expect(result.usage).toEqual(completed.usage);
+        });
+    });
+
     it('propagates API failures', async () => {
         create.mockRejectedValue(
             new Error('Anthropic unavailable'),

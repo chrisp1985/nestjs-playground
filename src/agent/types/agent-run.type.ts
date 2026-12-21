@@ -27,16 +27,50 @@ export type AgentRunOptions = {
      * truncated or refused response is not schema-checked.
      */
     outputSchema?: AgentOutputSchema;
+    /**
+     * Prompt caching for every LLM call of the run; omit for none. The whole
+     * conversation is still sent on each call: caching changes only how the
+     * provider bills and processes the repeated prefix, never the messages.
+     */
+    promptCaching?: AgentPromptCaching;
 };
 
 /** A JSON Schema object, as the provider accepts it. */
 export type AgentOutputSchema = Readonly<Record<string, unknown>>;
 
-export type AgentRunUsage = {
+/**
+ * Anthropic automatic prompt caching: one cache breakpoint, placed by the
+ * provider on the last cacheable block and moving forward as the conversation
+ * grows, so each call can read the prefix written by the call before it.
+ * Only the five-minute lifetime is offered.
+ */
+export type AgentPromptCaching = {
+    type: 'automatic';
+    ttl: '5m';
+};
+
+/**
+ * Token counts of one LLM call, or summed over a run. Input is split the way
+ * the provider bills it; the three parts are disjoint, and `inputTokens` is
+ * their sum, so it counts every input token exactly once whether or not it was
+ * cached. Without caching both cache counts are 0 and `inputTokens` equals
+ * `uncachedInputTokens`, as it always did.
+ */
+export type AgentTokenUsage = {
+    /** All input: uncached + cache creation + cache read. */
+    inputTokens: number;
+    /** Input after the last cache breakpoint, or all input without caching. */
+    uncachedInputTokens: number;
+    /** Input written to the cache by this call. */
+    cacheCreationInputTokens: number;
+    /** Input read from the cache. */
+    cacheReadInputTokens: number;
+    outputTokens: number;
+};
+
+export type AgentRunUsage = AgentTokenUsage & {
     llmCalls: number;
     toolCalls: number;
-    inputTokens: number;
-    outputTokens: number;
     durationMs: number;
 };
 

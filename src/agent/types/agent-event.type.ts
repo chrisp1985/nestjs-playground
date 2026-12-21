@@ -1,3 +1,5 @@
+import type { AgentTokenUsage } from './agent-run.type.js';
+
 export type AgentEvent = {
     timestamp: string;
 } & (
@@ -8,14 +10,12 @@ export type AgentEvent = {
         type: 'llm_call_started';
         iteration: number;
     }
-    | {
+    | ({
         type: 'llm_call_completed';
         iteration: number;
         durationMs: number;
         stopReason: string | null;
-        inputTokens: number;
-        outputTokens: number;
-    }
+    } & AgentTokenUsage)
     | {
         type: 'tool_requested';
         toolCallId: string;

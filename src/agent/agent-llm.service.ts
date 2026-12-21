@@ -1,5 +1,8 @@
 import type Anthropic from '@anthropic-ai/sdk';
-import type { AgentOutputSchema } from './types/agent-run.type.js';
+import type {
+    AgentOutputSchema,
+    AgentPromptCaching,
+} from './types/agent-run.type.js';
 
 export type AgentLlmRequest = {
     systemPrompt: string;
@@ -10,6 +13,8 @@ export type AgentLlmRequest = {
     timeoutMs?: number;
     /** Constrains the final text answer; see AgentRunOptions.outputSchema. */
     outputSchema?: AgentOutputSchema;
+    /** See AgentRunOptions.promptCaching; omit for no caching. */
+    promptCaching?: AgentPromptCaching;
 };
 
 export type AgentLlmResponse = Pick<

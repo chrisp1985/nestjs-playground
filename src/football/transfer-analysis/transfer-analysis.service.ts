@@ -2,7 +2,10 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { AgentOrchestrationService } from '../../agent/agent-orchestration.service.js';
 import { TRANSFER_ASSESSMENT_TOOLS } from '../../agent/agent-tool-sets.js';
 import type { AgentEventHandler } from '../../agent/types/agent-event.type.js';
-import type { AgentRunUsage } from '../../agent/types/agent-run.type.js';
+import type {
+  AgentPromptCaching,
+  AgentRunUsage,
+} from '../../agent/types/agent-run.type.js';
 import {
   TRANSFER_ANALYSIS_SYSTEM_PROMPT,
   transferAnalysisUserPrompt,
@@ -34,6 +37,24 @@ import {
 export const TRANSFER_ANALYSIS_STRUCTURED_OUTPUT = Symbol(
   'TRANSFER_ANALYSIS_STRUCTURED_OUTPUT',
 );
+
+/**
+ * Injection token: whether the agent's LLM calls use Anthropic automatic
+ * prompt caching (TRANSFER_ANALYSIS_PROMPT_CACHE). On unless set to false.
+ */
+export const TRANSFER_ANALYSIS_PROMPT_CACHING = Symbol(
+  'TRANSFER_ANALYSIS_PROMPT_CACHING',
+);
+
+/**
+ * Each call of the agent loop resends the conversation so far, so it can read
+ * what the previous call wrote to the cache. Five minutes covers the gap
+ * between calls of one run.
+ */
+export const TRANSFER_ANALYSIS_PROMPT_CACHE: AgentPromptCaching = {
+  type: 'automatic',
+  ttl: '5m',
+};
 
 export interface TransferAnalysisRun {
   result: TransferAnalysisResult;
@@ -70,6 +91,9 @@ export class TransferAnalysisService {
     @Optional()
     @Inject(TRANSFER_ANALYSIS_STRUCTURED_OUTPUT)
     private readonly structuredOutput: boolean = true,
+    @Optional()
+    @Inject(TRANSFER_ANALYSIS_PROMPT_CACHING)
+    private readonly promptCaching: boolean = true,
   ) {
     validateExecutionLimits(limits);
   }
@@ -91,6 +115,9 @@ export class TransferAnalysisService {
         ...this.limits,
         ...(this.structuredOutput !== false && {
           outputSchema: TRANSFER_ANALYSIS_DRAFT_SCHEMA,
+        }),
+        ...(this.promptCaching !== false && {
+          promptCaching: TRANSFER_ANALYSIS_PROMPT_CACHE,
         }),
       },
       onEvent,

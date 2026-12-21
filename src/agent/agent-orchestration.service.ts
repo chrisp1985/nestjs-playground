@@ -3,6 +3,11 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { AgentLlmService } from './agent-llm.service.js';
 import { AgentToolRegistry } from './agent-tool-registry.service.js';
 import {
+    addTokenUsage,
+    emptyTokenUsage,
+    llmCallTokenUsage,
+} from './agent-token-usage.js';
+import {
     AgentToolError,
     toolFailureMessage,
 } from './types/agent-tool-error.js';
@@ -55,8 +60,7 @@ export class AgentOrchestrationService {
         const usage: AgentRunUsage = {
             llmCalls: 0,
             toolCalls: 0,
-            inputTokens: 0,
-            outputTokens: 0,
+            ...emptyTokenUsage(),
             durationMs: 0,
         };
 
@@ -116,15 +120,18 @@ export class AgentOrchestrationService {
                             ...(options.outputSchema !== undefined && {
                                 outputSchema: options.outputSchema,
                             }),
+                            ...(options.promptCaching !== undefined && {
+                                promptCaching: options.promptCaching,
+                            }),
                         },
                         signal,
                     );
 
-                usage.inputTokens +=
-                    response.usage.input_tokens;
+                const callUsage = llmCallTokenUsage(
+                    response.usage,
+                );
 
-                usage.outputTokens +=
-                    response.usage.output_tokens;
+                addTokenUsage(usage, callUsage);
 
                 await emit({
                     type: 'llm_call_completed',
@@ -134,10 +141,7 @@ export class AgentOrchestrationService {
                         performance.now() - llmStartedAt,
                     ),
                     stopReason: response.stop_reason,
-                    inputTokens:
-                        response.usage.input_tokens,
-                    outputTokens:
-                        response.usage.output_tokens,
+                    ...callUsage,
                 });
 
                 signal.throwIfAborted();
