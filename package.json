@@ -21,7 +21,8 @@
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "import:senior-players": "node --env-file=.env --experimental-strip-types scripts/import-senior-players.ts",
-    "ingest:football": "node dist/football/ingestion/football-ingestion.cli.js"
+    "ingest:football": "node dist/football/ingestion/football-ingestion.cli.js",
+    "ingest:league-results": "node dist/football/league-results/league-results-ingestion.cli.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
