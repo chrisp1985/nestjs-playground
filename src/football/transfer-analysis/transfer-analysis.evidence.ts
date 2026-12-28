@@ -21,6 +21,7 @@ import { readPerformanceStatistic } from './performance-statistics.js';
 import type {
   DraftCandidate,
   EvidenceReference,
+  TransferAnalysisDraft,
 } from './transfer-analysis-draft.dto.js';
 import type {
   AnalysisEvidence,
@@ -338,6 +339,23 @@ export function qualifyingSearches(
   return allSearches(run).filter((search) =>
     isQualifyingSearch(search, criteria),
   );
+}
+
+/**
+ * What the qualifying searches returned about the players the draft proposes:
+ * a superset of the final recommendations, for reading supplementary evidence
+ * before the assembly.
+ */
+export function proposedCandidates(
+  criteria: TransferAnalysisCriteria,
+  draft: Pick<TransferAnalysisDraft, 'candidates'>,
+  run: AgentRunEvidence,
+): TransferCandidate[] {
+  const proposed = new Set(draft.candidates.map((item) => item.playerId));
+
+  return qualifyingSearches(criteria, run)
+    .flatMap((search) => search.candidates)
+    .filter((candidate) => proposed.has(candidate.playerId));
 }
 
 /**

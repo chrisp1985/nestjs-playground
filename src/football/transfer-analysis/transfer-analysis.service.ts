@@ -13,6 +13,9 @@ import {
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import { competitiveContextLeagueIds } from './competitive-context/competitive-context.scope.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
+import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
+import { recruitmentEvidenceQuery } from './recruitment-evidence/recruitment-evidence.scope.js';
+import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { decodeTransferAnalysisDraft } from './transfer-analysis-draft.validation.js';
@@ -70,11 +73,12 @@ export interface TransferAnalysisRun {
  * tools really returned, scores it and builds the report:
  *
  *   request -> agent run -> draft (structure checked) -> evidence verified
- *           -> league standings read -> candidates scored and ranked
- *           -> result (validated)
+ *           -> league standings and recruitment evidence read
+ *           -> candidates scored and ranked -> result (validated)
  *
- * The standings give each recommendation its competitive context. They are
- * not shown to the agent and do not affect scores or ranking.
+ * The standings give each recommendation its competitive context; with the
+ * recruitment evidence and the requested policy, they give its feasibility.
+ * None of these is shown to the agent or affects scores or ranking.
  *
  * The draft is requested as structured output (see
  * transfer-analysis-draft.schema.ts), which makes a malformed draft unlikely
@@ -100,6 +104,13 @@ export class TransferAnalysisService {
       CompetitiveContextAssessmentService,
       'assess'
     >,
+    @Inject(RecruitmentEvidenceService)
+    private readonly recruitmentEvidence: Pick<
+      RecruitmentEvidenceService,
+      'gather'
+    >,
+    @Inject(TransferFeasibilityService)
+    private readonly feasibility: Pick<TransferFeasibilityService, 'assess'>,
     @Inject(TRANSFER_ANALYSIS_EXECUTION_LIMITS)
     private readonly limits: TransferAnalysisExecutionLimits,
     @Optional()
@@ -138,10 +149,15 @@ export class TransferAnalysisService {
     );
     const draft = decodeTransferAnalysisDraft(run.response, criteria);
     // Read here so that the assembly stays free of I/O.
-    const standings = await this.standings.gather(
-      criteria.season,
-      competitiveContextLeagueIds(criteria, draft, run),
-    );
+    const [standings, recruitmentEvidence] = await Promise.all([
+      this.standings.gather(
+        criteria.season,
+        competitiveContextLeagueIds(criteria, draft, run),
+      ),
+      this.recruitmentEvidence.gather(
+        recruitmentEvidenceQuery(criteria, draft, run),
+      ),
+    ]);
     const result = assembleTransferAnalysis({
       criteria,
       draft,
@@ -149,6 +165,8 @@ export class TransferAnalysisService {
       scoring: this.scoring,
       standings,
       competitiveContext: this.competitiveContext,
+      recruitmentEvidence,
+      feasibility: this.feasibility,
     });
 
     return { result: parseTransferAnalysisResult(result), usage: run.usage };

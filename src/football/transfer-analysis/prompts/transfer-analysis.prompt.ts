@@ -227,7 +227,8 @@ Output rules:
   candidate's texts about that player and role only, and name no other
   candidate, who may not be in the final report.
 - executiveSummary: do not name, count or order candidates, because scoring
-  may still remove or reorder them.
+  may still remove or reorder them. Say nothing about fees, budgets or whether
+  a transfer is feasible; the application assesses that separately.
 - shortfallReason: a text when you propose fewer than recommendationCount
   candidates, otherwise null.
 - Keep each text to one to three sentences, and each list except candidates
@@ -238,11 +239,15 @@ Output rules:
  * The user message of a run. The criteria go in as JSON, so that no request
  * value can be read as part of the instructions; the candidate limit is
  * stated as a number, so the LLM need not derive it.
+ *
+ * The recruitment policy is left out: the application alone applies it, and
+ * it must not influence which candidates the LLM proposes.
  */
 export function transferAnalysisUserPrompt(
   criteria: TransferAnalysisCriteria,
   toolCallBudget: number,
 ): string {
+  const { recruitmentPolicy: _policy, ...shownCriteria } = criteria;
   const positions = criteria.positions?.length ?? 0;
   const scope =
     positions > 1
@@ -253,7 +258,7 @@ export function transferAnalysisUserPrompt(
 
   return [
     'Criteria:',
-    JSON.stringify(criteria, null, 1),
+    JSON.stringify(shownCriteria, null, 1),
     '',
     `Maximum candidates: ${draftCandidateLimit(criteria.recommendationCount)}` +
       ` in total, across ${scope}, reserves included. This is not a` +

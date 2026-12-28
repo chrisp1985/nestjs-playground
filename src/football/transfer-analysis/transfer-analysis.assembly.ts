@@ -11,7 +11,10 @@ import {
   candidateClubScope,
   targetClubScope,
 } from './competitive-context/competitive-context.scope.js';
+import type { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
+import type { RecruitmentEvidence } from './recruitment-evidence/recruitment-evidence.service.js';
 import type { LeagueStandingsEvidence } from './competitive-context/league-standings-evidence.service.js';
+import type { PolicyStatus } from './feasibility/transfer-feasibility.dto.js';
 import { readPerformanceStatistic } from './performance-statistics.js';
 import { scoringProfileFor } from './scoring/suitability-profiles.js';
 import type {
@@ -51,8 +54,8 @@ import { TRANSFER_ANALYSIS_LIMITS } from './transfer-analysis.validation.js';
  * Builds a TransferAnalysisResult from a validated draft and the evidence of
  * the run that produced it. Pure and deterministic. The draft contributes
  * judgement and prose; every figure, name, score and count comes from the
- * original service results or is calculated here. League standings are read
- * by the caller beforehand.
+ * original service results or is calculated here. League standings and
+ * recruitment evidence are read by the caller beforehand.
  *
  * The caller validates the result with parseTransferAnalysisResult.
  */
@@ -65,6 +68,9 @@ export interface AssemblyInput {
   /** Standings of the leagues given by competitiveContextLeagueIds. */
   standings: LeagueStandingsEvidence;
   competitiveContext: Pick<CompetitiveContextAssessmentService, 'assess'>;
+  /** About the players and clubs given by recruitmentEvidenceQuery. */
+  recruitmentEvidence: RecruitmentEvidence;
+  feasibility: Pick<TransferFeasibilityService, 'assess'>;
 }
 
 /** A proposal that was verified and scored. */
@@ -81,6 +87,8 @@ export function assembleTransferAnalysis({
   scoring,
   standings,
   competitiveContext,
+  recruitmentEvidence,
+  feasibility,
 }: AssemblyInput): TransferAnalysisResult {
   const club = collectClubEvidence(criteria, run);
   const searches = qualifyingSearches(criteria, run);
@@ -102,7 +110,8 @@ export function assembleTransferAnalysis({
 
   checkSummary(draft, run, selected);
 
-  // After selection, so that the context cannot influence it.
+  // After selection, so that neither the context nor the feasibility can
+  // influence it.
   const contextOf = (candidate: TransferCandidate) =>
     club.status === 'available'
       ? competitiveContext.assess({
@@ -112,9 +121,26 @@ export function assembleTransferAnalysis({
           standings,
         })
       : undefined;
-  const recommendations = selected.map((item, index) =>
-    recommendation(item, index, contextOf(item.candidate)),
-  );
+  const recommendations = selected.map((item, index) => {
+    const recommended = recommendation(item, index, contextOf(item.candidate));
+
+    return club.status === 'available'
+      ? {
+          ...recommended,
+          feasibility: feasibility.assess({
+            policy: criteria.recruitmentPolicy,
+            targetClub: {
+              clubId: club.tactical.club.clubId,
+              name: club.tactical.club.name,
+            },
+            player: recommended.player,
+            observedClub: recommended.mostRecentObservedClub,
+            competitiveContext: recommended.competitiveContext,
+            evidence: recruitmentEvidence,
+          }),
+        }
+      : recommended;
+  });
   const provided = recommendations.length;
 
   return {
@@ -134,7 +160,7 @@ export function assembleTransferAnalysis({
         : null,
     missingEvidence: missingEvidence(draft, excluded, provided, criteria),
     dataCoverage: dataCoverage(club, searches),
-    limitations: limitations(club, searches, selected),
+    limitations: limitations(club, searches, selected, recommendations),
   };
 }
 
@@ -525,6 +551,7 @@ function limitations(
   club: ClubEvidence,
   searches: readonly TransferCandidateSearchResult[],
   selected: readonly EligibleCandidate[],
+  recommendations: readonly TransferRecommendation[],
 ): TransferAnalysisLimitation[] {
   const search = searches.at(-1) ?? null;
   const conditional: [
@@ -563,6 +590,7 @@ function limitations(
           'Candidates for different roles are scored against different profiles, so their relative ranks are an ordering convention, not a comparison of quality.',
       ],
     ],
+    ['feasibility_assessed_separately', feasibilityCaveats(recommendations)],
   ];
 
   return [
@@ -573,8 +601,9 @@ function limitations(
     },
     {
       code: 'no_contract_wage_valuation_or_availability_data',
-      message:
-        'No contract, wage, age, valuation, injury or transfer availability data is held, and none is inferred.',
+      message: quotesRecruitmentEvidence(recommendations)
+        ? 'The match data holds no contract, wage, age, valuation, injury or transfer availability information, and none is inferred. Fee estimates and reports quoted under feasibility come from separately recorded sources.'
+        : 'No contract, wage, age, valuation, injury or transfer availability data is held, and none is inferred.',
     },
     {
       code: 'ingested_matches_not_full_season',
@@ -587,6 +616,44 @@ function limitations(
       return message ? [{ code, message: bounded(message) }] : [];
     }),
   ];
+}
+
+/** Which recommendations the policy would exclude, and where to look. */
+function feasibilityCaveats(
+  recommendations: readonly TransferRecommendation[],
+): (string | false)[] {
+  const named = (status: PolicyStatus) =>
+    recommendations
+      .filter((item) => item.feasibility?.policy.status === status)
+      .map((item) => item.player.name)
+      .join(', ');
+  const excluded = named('would_be_excluded');
+  const review = named('needs_review');
+
+  return [
+    recommendations.length > 0 &&
+      'Feasibility is assessed for each recommendation by the application, from recorded evidence. The executive summary and the explanations are written without it and are not a feasibility assessment.',
+    recommendations.some((item) => item.feasibility?.policy.flags.length) &&
+      'The recruitment policy did not influence selection or ranking.',
+    excluded !== '' && `It would exclude: ${excluded}.`,
+    review !== '' && `It needs review for: ${review}.`,
+  ];
+}
+
+function quotesRecruitmentEvidence(
+  recommendations: readonly TransferRecommendation[],
+): boolean {
+  return recommendations.some(
+    ({ feasibility }) =>
+      feasibility &&
+      [
+        feasibility.fee,
+        feasibility.signals.rivalry,
+        feasibility.signals.recentTransfer,
+        feasibility.signals.availability,
+        feasibility.signals.reputation,
+      ].some(({ evidence }) => evidence.length > 0),
+  );
 }
 
 function targetClubGaps(club: ClubEvidence): (string | false)[] {

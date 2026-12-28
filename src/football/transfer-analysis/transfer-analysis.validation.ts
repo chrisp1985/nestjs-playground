@@ -39,6 +39,7 @@ import {
   type RecommendationObservedClub,
   type RecommendationObservedPositions,
   type RecommendationShortfall,
+  type RecruitmentPolicy,
   type SquadNeed,
   type SuitabilityAssessment,
   type SuitabilityComponent,
@@ -69,7 +70,25 @@ import {
   compareStandings,
   evidenceAvailability,
 } from './competitive-context/competitive-context.rules.js';
+import {
+  checkFeasibility,
+  transferFeasibility,
+} from './feasibility/transfer-feasibility.validation.js';
+import { RECRUITMENT_EVIDENCE_LIMITS } from './recruitment-evidence/recruitment-evidence.file.js';
 import { performanceMetricUnitOf } from './performance-metric-units.js';
+import {
+  boundedNumber,
+  count,
+  countsOf,
+  exactObject,
+  isoDate,
+  list,
+  nullableNumber,
+  text,
+  textList,
+  TRANSFER_ANALYSIS_LIMITS,
+  unique,
+} from './transfer-analysis.validation-primitives.js';
 import {
   assessMetricEvidence,
   criterionOf,
@@ -80,6 +99,14 @@ import {
 } from './scoring/suitability-profiles.js';
 
 export { performanceMetricUnitOf } from './performance-metric-units.js';
+export {
+  exactObject,
+  list,
+  text,
+  textList,
+  TRANSFER_ANALYSIS_LIMITS,
+  unique,
+} from './transfer-analysis.validation-primitives.js';
 
 /*
  * Runtime validation of the transfer analysis request and of its structured
@@ -99,35 +126,13 @@ export { performanceMetricUnitOf } from './performance-metric-units.js';
  *   outside the request, or for a need that was not identified;
  * - a competitive context about other clubs, or whose comparison does not
  *   follow from its own standings;
+ * - a feasibility finding that does not follow from the policy and the
+ *   evidence it quotes;
  * - more recommendations than requested, or fewer without a reason.
  *
  * It cannot check that a value is the one a tool returned: that needs the
  * tool results and belongs to the orchestration service.
  */
-
-export const TRANSFER_ANALYSIS_LIMITS = {
-  minRecommendations: 1,
-  maxRecommendations: 10,
-  maxTextLength: 4_000,
-  maxListEntries: 30,
-  maxEvidenceItems: 20,
-  maxStatistics: 40,
-  maxBreakdownComponents: 12,
-  maxObservedClubs: 10,
-  /** Bound on any count, well beyond any real aggregate. */
-  maxCount: 1_000_000,
-  /** Bound on any metric value, as for candidate search filters. */
-  maxAbsoluteValue: SEARCH_LIMITS.maxAbsoluteFilterValue,
-  /**
-   * Allowed difference between a score and the same score recomputed from
-   * its breakdown or statistics: scores are rounded to one decimal.
-   */
-  scoreTolerance: 0.05,
-  /** Allowed difference between a breakdown weight and its profile weight. */
-  weightTolerance: 1e-9,
-  /** Allowed rounding of a formation proportion. */
-  proportionTolerance: 1e-3,
-} as const;
 
 export class InvalidTransferAnalysisRequestError extends Error {
   constructor(readonly issues: readonly string[]) {
@@ -154,6 +159,9 @@ const REQUEST_FIELDS = [
   'positions',
 ] as const;
 
+/** Well beyond any realistic list. */
+const MAX_EXCLUDED_SELLING_CLUBS = 100;
+
 export function validateTransferAnalysisRequest(
   input: unknown,
 ): TransferAnalysisCriteria {
@@ -175,7 +183,12 @@ function requestCriteria(
   issues: string[],
 ): TransferAnalysisCriteria | null {
   const before = issues.length;
-  const request = plainObject(input, field, REQUEST_FIELDS, issues);
+  const request = plainObject(
+    input,
+    field,
+    [...REQUEST_FIELDS, 'recruitmentPolicy'] as const,
+    issues,
+  );
 
   if (!request) {
     return null;
@@ -200,6 +213,11 @@ function requestCriteria(
     issues,
   );
   const positions = optionalPositions(request.positions, issues);
+  const policy = recruitmentPolicy(
+    request.recruitmentPolicy,
+    `${field}.recruitmentPolicy`,
+    issues,
+  );
 
   if (
     issues.length > before ||
@@ -217,7 +235,65 @@ function requestCriteria(
     recruitmentLeagueIds,
     recommendationCount,
     positions,
+    ...(policy && { recruitmentPolicy: policy }),
   };
+}
+
+/**
+ * Null when there is no policy, or an empty one. Any field but the two is
+ * rejected, so a total transfer budget is never mistaken for the maximum per
+ * player.
+ */
+function recruitmentPolicy(
+  value: unknown,
+  field: string,
+  issues: string[],
+): RecruitmentPolicy | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+
+  const policy = plainObject(
+    value,
+    field,
+    ['maxFeePerPlayerGbp', 'excludedSellingClubIds'] as const,
+    issues,
+  );
+
+  if (!policy) {
+    return null;
+  }
+
+  const maxFeePerPlayerGbp =
+    policy.maxFeePerPlayerGbp === undefined ||
+    policy.maxFeePerPlayerGbp === null
+      ? null
+      : boundedInteger(
+          policy.maxFeePerPlayerGbp,
+          `${field}.maxFeePerPlayerGbp`,
+          0,
+          RECRUITMENT_EVIDENCE_LIMITS.maxFeeGbp,
+          issues,
+        );
+  // Trimmed: an exclusion must not fail to match because of a stray space.
+  const excludedSellingClubIds = optionalArray(
+    policy.excludedSellingClubIds,
+    `${field}.excludedSellingClubIds`,
+    MAX_EXCLUDED_SELLING_CLUBS,
+    issues,
+  )
+    .map((item, index) =>
+      requiredId(item, `${field}.excludedSellingClubIds[${index}]`, issues),
+    )
+    .filter((id) => id !== null)
+    .map((id) => id.trim());
+
+  return maxFeePerPlayerGbp === null && excludedSellingClubIds.length === 0
+    ? null
+    : {
+        maxFeePerPlayerGbp,
+        excludedSellingClubIds: [...new Set(excludedSellingClubIds)],
+      };
 }
 
 function optionalLeagueIds(
@@ -300,7 +376,9 @@ export function parseTransferAnalysisResult(
   const criteriaRecord = exactObject(
     result.criteria,
     'criteria',
-    CRITERIA_FIELDS,
+    withPresent(result.criteria, CRITERIA_FIELDS, [
+      'recruitmentPolicy',
+    ] as const),
     issues,
   );
   const criteria = criteriaRecord
@@ -588,7 +666,39 @@ function checkRecommendations(
         issues,
       );
     }
+
+    if (item.feasibility) {
+      checkFeasibility(
+        item.feasibility,
+        {
+          policy: criteria.recruitmentPolicy,
+          targetClubId: criteria.clubId,
+          playerId: item.player.playerId,
+          observedClub: item.mostRecentObservedClub,
+          competitiveContext: item.competitiveContext,
+        },
+        `${field}.feasibility`,
+        issues,
+      );
+    }
   });
+}
+
+/** The required fields, and those of the optional ones the value has. */
+function withPresent<R extends string, O extends string>(
+  value: unknown,
+  required: readonly R[],
+  optional: readonly O[],
+): (R | O)[] {
+  return [
+    ...required,
+    ...optional.filter(
+      (key) =>
+        typeof value === 'object' &&
+        value !== null &&
+        Object.hasOwn(value, key),
+    ),
+  ];
 }
 
 /** The context must be about this request's club and this player's club. */
@@ -1275,20 +1385,14 @@ function recommendation(
   field: string,
   issues: string[],
 ): TransferRecommendation | null {
-  // Absent from results stored before the competitive context existed.
-  const hasContext =
-    typeof value === 'object' &&
-    value !== null &&
-    Object.hasOwn(value, 'competitiveContext');
-  const record:
-    | (Partial<Record<'competitiveContext', unknown>> &
-        Record<(typeof RECOMMENDATION_FIELDS)[number], unknown>)
-    | null = exactObject(
+  // Each is absent from results stored before it existed.
+  const record = exactObject(
     value,
     field,
-    hasContext
-      ? [...RECOMMENDATION_FIELDS, 'competitiveContext' as const]
-      : RECOMMENDATION_FIELDS,
+    withPresent(value, RECOMMENDATION_FIELDS, [
+      'competitiveContext',
+      'feasibility',
+    ] as const),
     issues,
   );
 
@@ -1348,12 +1452,15 @@ function recommendation(
     0,
     issues,
   );
-  const context = hasContext
+  const context = Object.hasOwn(record, 'competitiveContext')
     ? competitiveContext(
         record.competitiveContext,
         `${field}.competitiveContext`,
         issues,
       )
+    : undefined;
+  const feasibility = Object.hasOwn(record, 'feasibility')
+    ? transferFeasibility(record.feasibility, `${field}.feasibility`, issues)
     : undefined;
 
   if (statistics) {
@@ -1378,7 +1485,8 @@ function recommendation(
     strengths &&
     risks &&
     uncertainties &&
-    context !== null
+    context !== null &&
+    feasibility !== null
     ? {
         rank,
         player: { playerId: player.playerId, name: player.name },
@@ -1394,6 +1502,7 @@ function recommendation(
         risks,
         uncertainties,
         ...(context && { competitiveContext: context }),
+        ...(feasibility && { feasibility }),
       }
     : null;
 }
@@ -2527,211 +2636,4 @@ function limitation(
   const message = text(record.message, `${field}.message`, issues);
 
   return code && message !== null ? { code, message } : null;
-}
-
-// --- Primitives --------------------------------------------------------------
-// The exported ones are shared with transfer-analysis-draft.validation.ts.
-
-/** A plain object with exactly these fields: none missing, none extra. */
-export function exactObject<K extends string>(
-  value: unknown,
-  field: string,
-  fields: readonly K[],
-  issues: string[],
-): Record<K, unknown> | null {
-  const record = plainObject(value, field, fields, issues);
-
-  if (!record) {
-    return null;
-  }
-
-  const missing = fields.filter((key) => !Object.hasOwn(record, key));
-
-  if (missing.length > 0) {
-    issues.push(`${field} is missing fields: ${missing.join(', ')}`);
-    return null;
-  }
-
-  return record as Record<K, unknown>;
-}
-
-/**
- * An array of `min` to `max` items, each read by `item`. Null if the array
- * or any item is invalid; every problem is reported.
- */
-export function list<T>(
-  value: unknown,
-  field: string,
-  min: number,
-  max: number,
-  issues: string[],
-  item: (value: unknown, field: string, issues: string[]) => T | null,
-): T[] | null {
-  if (!Array.isArray(value)) {
-    issues.push(`${field} must be an array`);
-    return null;
-  }
-
-  if (value.length < min || value.length > max) {
-    issues.push(`${field} must contain from ${min} to ${max} entries`);
-    return null;
-  }
-
-  const items = value.map((entry, index) =>
-    item(entry, `${field}[${index}]`, issues),
-  );
-
-  return items.includes(null) ? null : (items as T[]);
-}
-
-export function text(
-  value: unknown,
-  field: string,
-  issues: string[],
-): string | null {
-  if (
-    typeof value !== 'string' ||
-    value.trim().length === 0 ||
-    value.length > TRANSFER_ANALYSIS_LIMITS.maxTextLength
-  ) {
-    issues.push(
-      `${field} must be a non-empty string of at most ${TRANSFER_ANALYSIS_LIMITS.maxTextLength} characters`,
-    );
-    return null;
-  }
-
-  return value;
-}
-
-export function textList(
-  value: unknown,
-  field: string,
-  min: number,
-  issues: string[],
-): string[] | null {
-  return list(
-    value,
-    field,
-    min,
-    TRANSFER_ANALYSIS_LIMITS.maxListEntries,
-    issues,
-    text,
-  );
-}
-
-function count(
-  value: unknown,
-  field: string,
-  issues: string[],
-  min = 0,
-): number | null {
-  return boundedInteger(
-    value,
-    field,
-    min,
-    TRANSFER_ANALYSIS_LIMITS.maxCount,
-    issues,
-  );
-}
-
-function countsOf<K extends string>(
-  record: Record<K, unknown>,
-  field: string,
-  fields: readonly K[],
-  issues: string[],
-): Record<K, number> | null {
-  const counts = {} as Record<K, number>;
-  let valid = true;
-
-  for (const key of fields) {
-    const result = count(record[key], `${field}.${key}`, issues);
-
-    if (result === null) {
-      valid = false;
-    } else {
-      counts[key] = result;
-    }
-  }
-
-  return valid ? counts : null;
-}
-
-function boundedNumber(
-  value: unknown,
-  field: string,
-  min: number,
-  max: number,
-  issues: string[],
-): number | null {
-  if (
-    typeof value !== 'number' ||
-    !Number.isFinite(value) ||
-    value < min ||
-    value > max
-  ) {
-    issues.push(`${field} must be a number from ${min} to ${max}`);
-    return null;
-  }
-
-  return value;
-}
-
-/** A finite number or null; undefined when invalid. */
-function nullableNumber(
-  value: unknown,
-  field: string,
-  issues: string[],
-): number | null | undefined {
-  if (value === null) {
-    return null;
-  }
-
-  if (
-    typeof value !== 'number' ||
-    !Number.isFinite(value) ||
-    Math.abs(value) > TRANSFER_ANALYSIS_LIMITS.maxAbsoluteValue
-  ) {
-    issues.push(
-      `${field} must be a finite number or null (null means not reported)`,
-    );
-    return undefined;
-  }
-
-  return value;
-}
-
-/** A UTC calendar date, YYYY-MM-DD. */
-function isoDate(
-  value: unknown,
-  field: string,
-  issues: string[],
-): string | null {
-  if (
-    typeof value !== 'string' ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
-    Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ||
-    new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value
-  ) {
-    issues.push(`${field} must be a date as YYYY-MM-DD`);
-    return null;
-  }
-
-  return value;
-}
-
-export function unique(
-  values: readonly string[],
-  field: string,
-  key: string,
-  issues: string[],
-): void {
-  const duplicates = values.filter(
-    (value, index) => values.indexOf(value) !== index,
-  );
-
-  if (duplicates.length > 0) {
-    issues.push(
-      `${field} has duplicate ${key}: ${[...new Set(duplicates)].join(', ')}`,
-    );
-  }
 }

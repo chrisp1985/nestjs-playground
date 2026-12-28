@@ -4,6 +4,14 @@ import { AgentModule } from '../../agent/agent.module.js';
 import { FootballCompetitiveContextModule } from '../league-results/football-competitive-context.module.js';
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
+import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
+import {
+  DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
+  TRANSFER_FEASIBILITY_THRESHOLDS,
+} from './feasibility/transfer-feasibility.thresholds.js';
+import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
+import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
+import { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import {
   DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
@@ -32,6 +40,20 @@ import {
     SuitabilityScoringService,
     LeagueStandingsEvidenceService,
     CompetitiveContextAssessmentService,
+    RecruitmentEvidenceService,
+    TransferFeasibilityService,
+    {
+      provide: RecruitmentEvidenceSource,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): RecruitmentEvidenceSource =>
+        ConfiguredRecruitmentEvidenceSource.fromFile(
+          config.get<string>('RECRUITMENT_EVIDENCE_FILE'),
+        ),
+    },
+    {
+      provide: TRANSFER_FEASIBILITY_THRESHOLDS,
+      useValue: DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
+    },
     {
       provide: TRANSFER_ANALYSIS_EXECUTION_LIMITS,
       useValue: DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,

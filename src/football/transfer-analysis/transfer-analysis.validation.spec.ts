@@ -8,6 +8,16 @@ import {
   SCORING_PROFILE_VERSION,
   type MetricScoringComponent,
 } from './scoring/suitability-profiles.js';
+import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
+import { DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS } from './feasibility/transfer-feasibility.thresholds.js';
+import {
+  availabilityReport,
+  completedTransfer,
+  feeEstimate,
+  gathered,
+  reputation,
+  rivalry,
+} from '../../../test/support/recruitment-evidence.fixtures.js';
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import {
   found,
@@ -326,6 +336,79 @@ describe('validateTransferAnalysisRequest', () => {
     });
   });
 
+  describe('recruitment policy', () => {
+    const policyOf = (recruitmentPolicy: unknown) =>
+      validateTransferAnalysisRequest({ ...criteria, recruitmentPolicy })
+        .recruitmentPolicy;
+
+    it('normalises a policy, and normalises it no further', () => {
+      const policy = policyOf({
+        maxFeePerPlayerGbp: 25_000_000,
+        excludedSellingClubIds: ['club-b', ' club-a ', 'club-b'],
+      });
+
+      expect(policy).toEqual({
+        maxFeePerPlayerGbp: 25_000_000,
+        excludedSellingClubIds: ['club-b', 'club-a'],
+      });
+      expect(policyOf(policy)).toEqual(policy);
+    });
+
+    it('accepts either restriction alone, and a maximum of zero', () => {
+      expect(policyOf({ maxFeePerPlayerGbp: 0 })).toEqual({
+        maxFeePerPlayerGbp: 0,
+        excludedSellingClubIds: [],
+      });
+      expect(policyOf({ excludedSellingClubIds: ['club-a'] })).toEqual({
+        maxFeePerPlayerGbp: null,
+        excludedSellingClubIds: ['club-a'],
+      });
+    });
+
+    it.each([
+      undefined,
+      null,
+      {},
+      { maxFeePerPlayerGbp: null, excludedSellingClubIds: [] },
+    ])('leaves %j out of the criteria', (recruitmentPolicy) => {
+      // The same criteria as before policies existed, key for key.
+      expect(
+        Object.keys(
+          validateTransferAnalysisRequest({ ...criteria, recruitmentPolicy }),
+        ),
+      ).toEqual(Object.keys(criteria));
+    });
+
+    it.each([
+      [{ maxFeePerPlayerGbp: -1 }, /maxFeePerPlayerGbp must be an integer/],
+      [{ maxFeePerPlayerGbp: 1.5 }, /maxFeePerPlayerGbp must be an integer/],
+      [{ maxFeePerPlayerGbp: '5' }, /maxFeePerPlayerGbp must be an integer/],
+      [{ maxFeePerPlayerGbp: 2e9 }, /maxFeePerPlayerGbp must be an integer/],
+      [
+        { excludedSellingClubIds: 'club-a' },
+        /excludedSellingClubIds must be an array/,
+      ],
+      [
+        { excludedSellingClubIds: ['club-a', ' '] },
+        /excludedSellingClubIds\[1\] must be a non-empty string/,
+      ],
+      [
+        { excludedSellingClubIds: Array.from({ length: 101 }, String) },
+        /at most 100 entries/,
+      ],
+      // A total budget is a different thing, and is not accepted as the cap.
+      [
+        { totalTransferBudgetGbp: 5 },
+        /recruitmentPolicy has unsupported fields: totalTransferBudgetGbp/,
+      ],
+      [[], /recruitmentPolicy must be an object/],
+    ])('rejects %j', (recruitmentPolicy, issue) => {
+      expect(
+        requestIssuesOf({ ...criteria, recruitmentPolicy }).join('; '),
+      ).toMatch(issue);
+    });
+  });
+
   it.each([0, 11, 2.5, '3', null])(
     'rejects recommendationCount %j',
     (recommendationCount) => {
@@ -499,6 +582,141 @@ describe('parseTransferAnalysisResult', () => {
   });
 
   // --- Scores ----------------------------------------------------------------
+
+  describe('feasibility', () => {
+    const policy = {
+      maxFeePerPlayerGbp: 20_000_000,
+      excludedSellingClubIds: ['club-a'],
+    };
+    const assessment = new TransferFeasibilityService(
+      DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
+    ).assess({
+      policy,
+      targetClub: { clubId: 'club-target', name: 'Target' },
+      player: { playerId: 'player-1', name: 'Player One' },
+      observedClub: {
+        status: 'observed',
+        club: { clubId: 'club-a', name: 'Club A' },
+        clubs: [{ clubId: 'club-a', name: 'Club A' }],
+        lastAppearanceDate: '2026-10-04',
+      },
+      evidence: gathered({
+        feeEstimates: [feeEstimate({ playerId: 'player-1' })],
+        rivalries: [rivalry({ clubIds: ['club-a', 'club-target'] })],
+        completedTransfers: [completedTransfer({ playerId: 'player-1' })],
+        availabilityReports: [availabilityReport({ playerId: 'player-1' })],
+        reputationAssessments: [
+          reputation({ recordId: 'r1', clubId: 'club-a', score: 80 }),
+          reputation({ recordId: 'r2', clubId: 'club-target', score: 50 }),
+        ],
+      }),
+    });
+    const FEASIBILITY = ['recommendations', 0, 'feasibility'];
+    const assessed = (path: (string | number)[] = [], value?: unknown) => {
+      const result = withValue(FEASIBILITY, structuredClone(assessment));
+
+      result.criteria = { ...criteria, recruitmentPolicy: policy };
+
+      if (path.length > 0) {
+        const keys = [...FEASIBILITY, ...path];
+        const last = keys.pop()!;
+        const target = keys.reduce<any>((item, key) => item[key], result);
+
+        target[last] = value;
+      }
+
+      return result;
+    };
+
+    it('accepts the assessment the service makes, also through JSON', () => {
+      const result = assessed();
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(decodeTransferAnalysisResult(JSON.stringify(result))).toEqual(
+        result,
+      );
+    });
+
+    it('accepts results stored before it or the policy existed', () => {
+      const parsed = parseTransferAnalysisResult(validResult());
+
+      expect(parsed.recommendations[0]).not.toHaveProperty('feasibility');
+      expect(parsed.criteria).not.toHaveProperty('recruitmentPolicy');
+    });
+
+    it.each<[string, (string | number)[], unknown, RegExp]>([
+      [
+        'a better fee comparison than the estimates give',
+        ['fee', 'status'],
+        'above_estimate',
+        /fee\.status must be "within_estimate"/,
+      ],
+      [
+        'another fee range',
+        ['fee', 'estimatedRangeGbp', 'minGbp'],
+        0,
+        /fee\.estimatedRangeGbp must be/,
+      ],
+      [
+        'another maximum than requested',
+        ['fee', 'maxFeePerPlayerGbp'],
+        1,
+        /fee\.maxFeePerPlayerGbp must be 20000000/,
+      ],
+      [
+        'stale evidence that is passed off as used',
+        ['fee', 'evidence', 0, 'asOfDate'],
+        '2020-01-01',
+        /fee\.evidence uses must be \["stale"\]/,
+      ],
+      ['a hidden exclusion', ['policy', 'flags'], [], /policy\.flags must be/],
+      [
+        'a policy status the flags contradict',
+        ['policy', 'status'],
+        'no_restriction_found',
+        /policy\.status must be "would_be_excluded"/,
+      ],
+      [
+        'a claim that the policy was applied',
+        ['policy', 'appliedToSelection'],
+        true,
+        /appliedToSelection must be false/,
+      ],
+      [
+        'evidence without a source',
+        ['signals', 'availability', 'evidence', 0, 'source'],
+        '',
+        /source must be a non-empty string/,
+      ],
+      [
+        "another player's evidence",
+        ['signals', 'availability', 'evidence', 0, 'playerId'],
+        'player-9',
+        /quotes evidence about another player/,
+      ],
+      [
+        "another club's rivalry",
+        ['signals', 'rivalry', 'evidence', 0, 'clubIds'],
+        ['club-target', 'club-z'],
+        /quotes evidence about clubs other than/,
+      ],
+      [
+        'a sporting signal without a competitive context',
+        ['signals', 'sporting', 'status'],
+        'material_step_down',
+        /signals\.sporting\.status must be "not_assessed"/,
+      ],
+      [
+        'an overall probability',
+        ['probability'],
+        0.7,
+        /unsupported fields: probability/,
+      ],
+      ['no limitations', ['limitations'], [], /limitations must contain/],
+    ])('rejects %s', (_label, path, value, issue) => {
+      expect(issuesOf(assessed(path, value)).join('; ')).toMatch(issue);
+    });
+  });
 
   describe('suitability scores', () => {
     it.each([-1, 100.5, Number.NaN, '72', null])(

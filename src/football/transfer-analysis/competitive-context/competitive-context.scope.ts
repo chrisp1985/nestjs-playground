@@ -6,7 +6,7 @@ import type {
 } from '../transfer-analysis.dto.js';
 import {
   collectClubEvidence,
-  qualifyingSearches,
+  proposedCandidates,
   type AgentRunEvidence,
   type AvailableClubEvidence,
 } from '../transfer-analysis.evidence.js';
@@ -80,17 +80,9 @@ export function competitiveContextLeagueIds(
   run: AgentRunEvidence,
 ): string[] {
   const club = collectClubEvidence(criteria, run);
+  const candidates = proposedCandidates(criteria, draft, run);
 
-  if (club.status !== 'available') {
-    return [];
-  }
-
-  const proposed = new Set(draft.candidates.map((item) => item.playerId));
-  const candidates = qualifyingSearches(criteria, run)
-    .flatMap((search) => search.candidates)
-    .filter((candidate) => proposed.has(candidate.playerId));
-
-  if (candidates.length === 0) {
+  if (club.status !== 'available' || candidates.length === 0) {
     return [];
   }
 

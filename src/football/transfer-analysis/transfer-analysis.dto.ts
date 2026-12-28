@@ -1,4 +1,5 @@
 import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
+import type { TransferFeasibilityAssessment } from './feasibility/transfer-feasibility.dto.js';
 import type { ObservedClub } from '../recruitment/transfer-candidate.dto.js';
 import type {
   ObservedPosition,
@@ -15,9 +16,13 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
  * The result is assembled from the four read-only football tools (player
  * statistics, squad analysis, team tactical profile, transfer candidate
  * search) and, for each recommendation's competitive context, from stored
- * league results. Everything in it is OBSERVED evidence from locally ingested
- * matches: there is no field for contracts, wages, transfer valuations or
- * availability, because no source provides them and they must not be invented.
+ * league results. All of that is OBSERVED evidence from locally ingested
+ * matches, which says nothing about contracts, wages, valuations or
+ * availability; none may be invented.
+ *
+ * The one exception is each recommendation's `feasibility`. It quotes
+ * separately recorded evidence, such as fee estimates, always with its source
+ * and date, and reports whatever is not recorded as unknown.
  *
  * As everywhere in the football domain, `null` means "not reported" and is
  * never used for zero; zero is never used for "not reported".
@@ -26,6 +31,31 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
  */
 
 // --- Request -----------------------------------------------------------------
+
+/**
+ * What the caller wants to allow: a scenario for this analysis, not a club's
+ * verified budget or known stance. It is checked against the evidence for
+ * each recommendation (see TransferRecommendation.feasibility), and does not
+ * influence which players are recommended.
+ */
+export interface RecruitmentPolicyRequest {
+  /**
+   * Maximum fee for any one player, in whole pounds; omitted or null for no
+   * maximum. 0 allows only transfers without a fee. This is not a total
+   * transfer budget: recommendations are never added up against it.
+   */
+  maxFeePerPlayerGbp?: number | null;
+  /** Clubs not to buy from; omitted, null or empty for none. */
+  excludedSellingClubIds?: string[] | null;
+}
+
+/** A validated policy, which restricts something. */
+export interface RecruitmentPolicy {
+  /** Null for no maximum. */
+  maxFeePerPlayerGbp: number | null;
+  /** Trimmed and deduplicated; empty for none. */
+  excludedSellingClubIds: string[];
+}
 
 /**
  * The analysis request as a caller supplies it. Validated by
@@ -50,9 +80,16 @@ export interface TransferAnalysisRequest {
   recommendationCount: number;
   /** Positions to recruit for; omitted or null for every position. */
   positions?: ObservedPosition[] | null;
+  /** Omitted or null for no policy. */
+  recruitmentPolicy?: RecruitmentPolicyRequest | null;
 }
 
-/** A validated request, normalised: every field present, ids deduplicated. */
+/**
+ * A validated request, normalised: ids deduplicated, and every field present
+ * except recruitmentPolicy. That one is left out unless it restricts
+ * something, so criteria without a policy are the same as those stored before
+ * policies existed.
+ */
 export interface TransferAnalysisCriteria {
   clubId: string;
   season: string;
@@ -61,6 +98,7 @@ export interface TransferAnalysisCriteria {
   recommendationCount: number;
   /** Pitch order; null for every position. */
   positions: ObservedPosition[] | null;
+  recruitmentPolicy?: RecruitmentPolicy;
 }
 
 // --- Evidence ----------------------------------------------------------------
@@ -328,6 +366,13 @@ export interface TransferRecommendation {
    * from results stored before it was introduced.
    */
   competitiveContext?: RecommendationCompetitiveContext;
+  /**
+   * The requested recruitment policy and the recorded evidence about this
+   * transfer, assessed by the application. Informative only, like the
+   * competitive context: a player the policy would exclude is still listed.
+   * Absent from results stored before it was introduced.
+   */
+  feasibility?: TransferFeasibilityAssessment;
 }
 
 // --- Result ------------------------------------------------------------------
@@ -376,6 +421,7 @@ export const TRANSFER_ANALYSIS_LIMITATION_CODES = [
   'target_club_data_incomplete',
   'recruitment_data_incomplete',
   'heuristic_suitability_scores',
+  'feasibility_assessed_separately',
 ] as const;
 
 export type TransferAnalysisLimitationCode =
@@ -396,6 +442,10 @@ export interface TransferAnalysisResult {
   outcome: TransferAnalysisOutcome;
   /** The request the result answers. */
   criteria: TransferAnalysisCriteria;
+  /**
+   * Written by the LLM, which sees neither the recruitment policy nor any
+   * feasibility evidence. It is not a feasibility assessment.
+   */
   executiveSummary: string;
   tacticalAssessment: TacticalAssessment;
   /** At least one when there are recommendations. */

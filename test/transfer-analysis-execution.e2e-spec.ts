@@ -28,6 +28,13 @@ import { AgentExecutionSubmissionService } from '../src/agent/runs/agent-executi
 import { AgentExecutionWorkerService } from '../src/agent/runs/agent-execution-worker.service.js';
 import { AgentRunService } from '../src/agent/runs/agent-run.service.js';
 import { AGENT_RUN_PROCESSING_LEASE_MS } from '../src/agent/runs/agent-run.lease.js';
+import { TransferFeasibilityService } from '../src/football/transfer-analysis/feasibility/transfer-feasibility.service.js';
+import {
+  DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
+  TRANSFER_FEASIBILITY_THRESHOLDS,
+} from '../src/football/transfer-analysis/feasibility/transfer-feasibility.thresholds.js';
+import { ConfiguredRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/configured-recruitment-evidence.source.js';
+import { RecruitmentEvidenceService } from '../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.service.js';
 import { TransferAnalysisService } from '../src/football/transfer-analysis/transfer-analysis.service.js';
 import {
   DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
@@ -189,6 +196,22 @@ describe('Transfer analysis execution (e2e)', () => {
       );
     });
 
+    it('wires the feasibility layer, with its evidence source and thresholds', () => {
+      const analysis = app.get(TransferAnalysisService);
+      const evidence = app.get(RecruitmentEvidenceService, { strict: false });
+
+      expect(Reflect.get(analysis, 'recruitmentEvidence')).toBe(evidence);
+      expect(Reflect.get(evidence, 'source')).toBeInstanceOf(
+        ConfiguredRecruitmentEvidenceSource,
+      );
+      expect(Reflect.get(analysis, 'feasibility')).toBeInstanceOf(
+        TransferFeasibilityService,
+      );
+      expect(app.get(TRANSFER_FEASIBILITY_THRESHOLDS)).toEqual(
+        DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
+      );
+    });
+
     it('keeps the transfer analysis timeout within the processing lease', () => {
       const limits = app.get(TRANSFER_ANALYSIS_EXECUTION_LIMITS);
 
@@ -241,8 +264,89 @@ describe('Transfer analysis execution (e2e)', () => {
       });
     });
 
+    it('stores a normalised recruitment policy, which the worker reads back', async () => {
+      const runId = await submit({
+        clubId: UNKNOWN_CLUB,
+        season: SEASON,
+        recommendationCount: 1,
+        recruitmentPolicy: {
+          maxFeePerPlayerGbp: 20_000_000,
+          excludedSellingClubIds: ['c_e2e_rival', ' c_e2e_rival '],
+        },
+      });
+      const recruitmentPolicy = {
+        maxFeePerPlayerGbp: 20_000_000,
+        excludedSellingClubIds: ['c_e2e_rival'],
+      };
+
+      expect((await runs.findById(runId))?.request).toEqual({
+        clubId: UNKNOWN_CLUB,
+        season: SEASON,
+        leagueId: null,
+        recruitmentLeagueIds: null,
+        recommendationCount: 1,
+        positions: null,
+        recruitmentPolicy,
+      });
+
+      script.push(
+        toolUse('get_team_tactical_profile', {
+          clubId: UNKNOWN_CLUB,
+          season: SEASON,
+        }),
+        text({
+          executiveSummary: 'The club is not in the ingested data.',
+          tacticalAssessment: {
+            status: 'insufficient_evidence',
+            summary: 'No matches of the club were found.',
+            characteristics: [],
+            limitations: [],
+          },
+          squadNeeds: [],
+          candidates: [],
+          shortfallReason: 'The club could not be analysed.',
+          missingEvidence: ['Matches of the club.'],
+        }),
+      );
+
+      await worker.process(runId, 1);
+
+      const run = await runs.findById(runId);
+      const stored = run?.result as { result: unknown };
+
+      expect(run?.status).toBe('completed');
+      expect(parseTransferAnalysisResult(stored.result).criteria).toMatchObject(
+        {
+          recruitmentPolicy,
+        },
+      );
+      // The LLM is not told of the policy.
+      expect(JSON.stringify(llmRequests)).not.toContain('c_e2e_rival');
+    });
+
+    it('stores no policy key for a request without one', async () => {
+      const runId = await submit({
+        clubId: UNKNOWN_CLUB,
+        season: SEASON,
+        recommendationCount: 1,
+      });
+
+      expect((await runs.findById(runId))?.request).not.toHaveProperty(
+        'recruitmentPolicy',
+      );
+    });
+
     it.each([
       ['an empty body', {}],
+      [
+        'an invalid recruitment policy',
+        {
+          clubId: UNKNOWN_CLUB,
+          season: SEASON,
+          recommendationCount: 1,
+          recruitmentPolicy: { totalTransferBudgetGbp: 50 },
+        },
+      ],
       [
         'an unknown field',
         {

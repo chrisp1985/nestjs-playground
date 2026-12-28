@@ -1,6 +1,6 @@
 import { inspect } from 'node:util';
 import { Logger } from '@nestjs/common';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentLlmRequest,
   AgentLlmResponse,
@@ -43,7 +43,17 @@ import { ClubCompetitiveContextService } from '../league-results/club-competitiv
 import type { LeagueResultsReadRepository } from '../league-results/league-results-read.repository.js';
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import { storedLeague } from '../../../test/support/competitive-context.fixtures.js';
+import { feeEstimate } from '../../../test/support/recruitment-evidence.fixtures.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
+import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
+import { DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS } from './feasibility/transfer-feasibility.thresholds.js';
+import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
+import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
+import type { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
+import {
+  noRecruitmentEvidence,
+  type RecruitmentEvidenceRecords,
+} from './recruitment-evidence/recruitment-evidence.types.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import type {
   DraftCandidate,
@@ -51,7 +61,10 @@ import type {
 } from './transfer-analysis-draft.dto.js';
 import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { InvalidTransferAnalysisDraftError } from './transfer-analysis-draft.validation.js';
-import type { TransferAnalysisRequest } from './transfer-analysis.dto.js';
+import type {
+  TransferAnalysisRequest,
+  TransferRecommendation,
+} from './transfer-analysis.dto.js';
 import { TransferAnalysisFailedError } from './transfer-analysis.errors.js';
 import { AGENT_RUN_PROCESSING_LEASE_MS } from '../../agent/runs/agent-run.lease.js';
 import {
@@ -451,12 +464,22 @@ function setup(
     structuredOutput?: boolean;
     promptCaching?: boolean;
     findLeagueResults?: LeagueResultsReadRepository['findLeagueResults'];
+    evidence?: Partial<RecruitmentEvidenceRecords>;
+    findEvidence?: RecruitmentEvidenceSource['findEvidence'];
   } = {},
 ) {
   // No league results are stored unless a test provides them.
   const findLeagueResults = vi.fn<
     LeagueResultsReadRepository['findLeagueResults']
   >(options.findLeagueResults ?? (async () => null));
+  // No recruitment evidence is recorded unless a test provides it.
+  const evidenceSource = new ConfiguredRecruitmentEvidenceSource({
+    ...noRecruitmentEvidence(),
+    ...options.evidence,
+  });
+  const findEvidence = vi.fn<RecruitmentEvidenceSource['findEvidence']>(
+    options.findEvidence ?? ((query) => evidenceSource.findEvidence(query)),
+  );
   const tacticalRepository = {
     loadEvidence: vi.fn<TeamTacticalRepository['loadEvidence']>(
       async ({ clubId }) => (clubId === HOME ? tacticalEvidence() : null),
@@ -561,6 +584,8 @@ function setup(
       } as unknown as LeagueResultsReadRepository),
     ),
     new CompetitiveContextAssessmentService(),
+    new RecruitmentEvidenceService({ findEvidence }),
+    new TransferFeasibilityService(DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS),
     DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
     options.structuredOutput,
     options.promptCaching,
@@ -592,6 +617,7 @@ function setup(
     candidateRepository,
     playerRepository,
     findLeagueResults,
+    findEvidence,
   };
 }
 
@@ -1041,6 +1067,7 @@ describe('TransferAnalysisService', () => {
         'partial_metric_coverage',
         'provisional_position_mapping',
         'heuristic_suitability_scores',
+        'feasibility_assessed_separately',
       ]);
     });
 
@@ -1684,7 +1711,12 @@ describe('competitive context of recommendations', () => {
     const [full, none, failed] = results.map((result) => ({
       ...result,
       recommendations: result.recommendations.map(
-        ({ competitiveContext: _context, ...item }) => item,
+        ({ competitiveContext: _context, feasibility, ...item }) => {
+          // The one feasibility signal that is about the standings.
+          const { sporting: _sporting, ...signals } = feasibility!.signals;
+
+          return { ...item, feasibility: { ...feasibility, signals } };
+        },
       ),
     }));
 
@@ -1709,6 +1741,188 @@ describe('competitive context of recommendations', () => {
     );
 
     expect(findLeagueResults).not.toHaveBeenCalled();
+  });
+});
+
+describe('feasibility of recommendations', () => {
+  const proposals = [
+    proposal('p_archer', 'Alex Archer'),
+    proposal('p_brook', 'Ben Brook'),
+    proposal('p_cole', 'Carl Cole'),
+  ];
+  const STEPS = [...CLUB_STEPS, search()];
+  const request = { ...REQUEST, recommendationCount: 3 };
+  const policy = {
+    maxFeePerPlayerGbp: 20_000_000,
+    excludedSellingClubIds: ['c_p_archer'],
+  };
+  const evidence = {
+    feeEstimates: [
+      feeEstimate({
+        recordId: 'fee-brook',
+        playerId: 'p_brook',
+        minGbp: 30_000_000,
+        maxGbp: 40_000_000,
+        asOfDate: '2026-11-01',
+      }),
+    ],
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers({
+      now: new Date('2026-12-01T10:00:00Z'),
+      toFake: ['Date'],
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('flags what the policy would exclude without changing selection, ranking or the agent run', async () => {
+    const plain = setup();
+    const restricted = setup({ evidence });
+    const before = await plain.analyse(STEPS, draft(proposals), request);
+    const after = await restricted.analyse(STEPS, draft(proposals), {
+      ...request,
+      recruitmentPolicy: policy,
+    });
+    const withoutFeasibility = (items: TransferRecommendation[]) =>
+      items.map(({ feasibility: _feasibility, ...item }) => item);
+
+    expect(withoutFeasibility(after.result.recommendations)).toEqual(
+      withoutFeasibility(before.result.recommendations),
+    );
+    // Not even the prompt differs: the LLM is told nothing of the policy.
+    expect(restricted.requests).toEqual(plain.requests);
+
+    expect(parseTransferAnalysisResult(after.result)).toEqual(after.result);
+    expect(after.result.criteria.recruitmentPolicy).toEqual(policy);
+    expect(
+      after.result.recommendations.map((item) => [
+        item.player.playerId,
+        item.feasibility?.policy.status,
+        item.feasibility?.policy.flags.map((flag) => flag.code),
+      ]),
+    ).toEqual([
+      [
+        'p_archer',
+        'would_be_excluded',
+        ['excluded_selling_club', 'fee_cap_not_checked'],
+      ],
+      ['p_brook', 'needs_review', ['fee_estimate_above_cap']],
+      ['p_cole', 'needs_review', ['fee_cap_not_checked']],
+    ]);
+  });
+
+  it('says that the summary is no feasibility assessment, and names who would be excluded', async () => {
+    const { analyse } = setup({ evidence });
+    const { result } = await analyse(STEPS, draft(proposals), {
+      ...request,
+      recruitmentPolicy: policy,
+    });
+    const message = (code: string) =>
+      result.limitations.find((item) => item.code === code)?.message;
+
+    expect(message('feasibility_assessed_separately')).toContain(
+      'are not a feasibility assessment',
+    );
+    expect(message('feasibility_assessed_separately')).toContain(
+      'It would exclude: Alex Archer. It needs review for: Ben Brook, Carl Cole.',
+    );
+    // No longer true that no valuation data at all is held.
+    expect(
+      message('no_contract_wage_valuation_or_availability_data'),
+    ).toContain('separately recorded sources');
+  });
+
+  it('assesses a request without a policy, with everything unknown by default', async () => {
+    const { analyse } = setup();
+    const { result } = await analyse(STEPS, draft(proposals), request);
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(result.criteria).not.toHaveProperty('recruitmentPolicy');
+
+    for (const { feasibility } of result.recommendations) {
+      expect(feasibility).toMatchObject({
+        assessedOn: '2026-12-01',
+        policy: { status: 'no_policy', flags: [] },
+        fee: {
+          status: 'unknown',
+          reason: 'no_fee_cap_requested',
+          estimatedRangeGbp: null,
+        },
+        signals: {
+          rivalry: { status: 'unknown', reason: 'no_evidence' },
+          recentTransfer: { status: 'unknown', reason: 'no_evidence' },
+          availability: { status: 'unknown', reason: 'no_evidence' },
+          reputation: { status: 'unknown', reason: 'no_evidence' },
+        },
+      });
+    }
+
+    expect(
+      result.limitations.find(
+        (item) =>
+          item.code === 'no_contract_wage_valuation_or_availability_data',
+      )?.message,
+    ).toMatch(/^No contract, wage/);
+  });
+
+  it('reads the evidence of all proposed players and clubs in one lookup', async () => {
+    const { analyse, findEvidence } = setup();
+
+    await analyse(STEPS, draft(proposals), request);
+
+    expect(findEvidence.mock.calls).toEqual([
+      [
+        {
+          playerIds: ['p_archer', 'p_brook', 'p_cole'],
+          clubIds: [HOME, 'c_p_archer', 'c_p_brook', 'c_p_cole'],
+        },
+      ],
+    ]);
+  });
+
+  it('completes with a technical gap when the evidence cannot be read', async () => {
+    vi.spyOn(Logger.prototype, 'error').mockReturnValue();
+
+    const { analyse } = setup({
+      findEvidence: async () => {
+        throw new Error('disk failure');
+      },
+    });
+    const { result } = await analyse(STEPS, draft(proposals), {
+      ...request,
+      recruitmentPolicy: policy,
+    });
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(result.recommendations[0].feasibility).toMatchObject({
+      // The exclusion needs no recorded evidence.
+      policy: { status: 'would_be_excluded' },
+      fee: { status: 'unknown', reason: 'lookup_failed' },
+      signals: { availability: { reason: 'lookup_failed' } },
+    });
+    expect(JSON.stringify(result)).not.toContain('disk failure');
+  });
+
+  it('reads no evidence when nothing is proposed', async () => {
+    const { analyse, findEvidence } = setup();
+    const { result } = await analyse(
+      STEPS,
+      draft([], {
+        shortfallReason: 'None fits.',
+        missingEvidence: ['Suitable strikers.'],
+      }),
+      { ...request, recruitmentPolicy: policy },
+    );
+
+    expect(findEvidence).not.toHaveBeenCalled();
+    expect(result.limitations.map((item) => item.code)).not.toContain(
+      'feasibility_assessed_separately',
+    );
   });
 });
 
@@ -1759,6 +1973,8 @@ describe('transfer analysis execution limits', () => {
           new SuitabilityScoringService(),
           { gather: vi.fn() },
           new CompetitiveContextAssessmentService(),
+          { gather: vi.fn() },
+          { assess: vi.fn() },
           { ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS, timeoutMs: 600_000 },
         ),
     ).toThrow(/processing lease/);

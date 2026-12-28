@@ -45,6 +45,16 @@ describe('TransferAnalysisModule', () => {
   });
 });
 
+describe('recruitment evidence file', () => {
+  it('is optional, and may be left empty', () => {
+    for (const env of [{}, { RECRUITMENT_EVIDENCE_FILE: '' }]) {
+      expect(
+        envValidationSchema.validate({ ...REQUIRED_ENV, ...env }).error,
+      ).toBeUndefined();
+    }
+  });
+});
+
 describe('transfer analysis switches', () => {
   it.each([
     [undefined, true],

@@ -531,6 +531,58 @@ It needs `VOYAGE_API_KEY` and a running database with `04-document-chunks.sql` a
 - `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model. Now that the policy comes from the documents, these are how I'll check it's actually being followed.
 - Removing the unused `training-policy-*` files.
 
+## Transfer feasibility
+
+`POST /football/transfer-analyses` accepts an optional `recruitmentPolicy`:
+
+```json
+{
+  "clubId": "<club id>",
+  "season": "2026/2027",
+  "recommendationCount": 3,
+  "recruitmentPolicy": {
+    "maxFeePerPlayerGbp": 20000000,
+    "excludedSellingClubIds": ["<club id>"]
+  }
+}
+```
+
+- The policy is a scenario you set, not a verified club budget. `maxFeePerPlayerGbp` applies to each player on its own; it's not a total transfer budget, and fees are never added up.
+- Each recommendation gets a `feasibility` block with the policy check, the fee comparison and separate signals for rivalry, recent transfers, availability, reputation and sporting level. Application rules calculate it, not the LLM, and there's no overall score or probability.
+- **It doesn't change who is recommended or in what order.** `feasibility.policy.status` is `would_be_excluded` for a player last observed at an excluded club. Fee estimates are uncertain, so a fee above the maximum (or unknown) gives `needs_review` instead.
+- Missing, stale and future-dated evidence is `unknown`: never zero, and never a "no".
+
+### Recruitment evidence
+
+**No evidence is included, and no provider is connected.** PitchAPI match data has no fees, rivalries, reputations, completed transfers or availability, so all of these are `unknown` until you record some. Enter only facts you can attribute: every record needs a `source`, a checkable `reference` and an `asOfDate`. Point `RECRUITMENT_EVIDENCE_FILE` at a JSON file like this (the values show the format only):
+
+```json
+{
+  "formatVersion": 1,
+  "feeEstimates": [
+    {
+      "recordId": "fee-1",
+      "source": "<publisher>",
+      "reference": "<URL or citation>",
+      "asOfDate": "2026-11-01",
+      "playerId": "<player id>",
+      "basis": "estimated_transfer_fee",
+      "minGbp": 10000000,
+      "maxGbp": 15000000
+    }
+  ],
+  "rivalries": [],
+  "reputationMethodologies": [],
+  "reputationAssessments": [],
+  "completedTransfers": [],
+  "availabilityReports": []
+}
+```
+
+The other records are described in `recruitment-evidence.types.ts`. In the file, a reputation score names its methodology by `methodologyId` and `methodologyVersion`, and only scores with the same methodology are compared. Don't enter a market valuation as a fee estimate: it's a different figure. The file is read at startup, and the app won't start if it's invalid. To use a provider instead, bind another `RecruitmentEvidenceSource` in `TransferAnalysisModule`.
+
+The age limits and the 0.3 points per game that counts as a material sporting step down are heuristics, not calibrated. They're explained in `transfer-feasibility.thresholds.ts`, can be overridden through the `TRANSFER_FEASIBILITY_THRESHOLDS` provider, and are reported in every assessment.
+
 ## Running the service
 
 | Command              | What it does                                   |
@@ -561,6 +613,7 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `ANTHROPIC_API_KEY`      | when `LLM_PROVIDER=anthropic`    |                         | Anthropic API key                                                                 |
 | `ANTHROPIC_MODEL`        | when `LLM_PROVIDER=anthropic`    |                         | Claude model ID, e.g. `claude-sonnet-5-5`                                         |
 | `TRANSFER_ANALYSIS_STRUCTURED_OUTPUT` | no                  | `true`                  | Constrain the transfer analysis draft to its JSON Schema (Anthropic structured outputs); `false` turns it off |
+| `RECRUITMENT_EVIDENCE_FILE` | no                            |                         | JSON file of sourced recruitment evidence, see [Transfer feasibility](#transfer-feasibility); without it that evidence is reported as unknown |
 | `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
 | `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |
