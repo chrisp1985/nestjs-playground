@@ -1,6 +1,9 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AgentModule } from '../../agent/agent.module.js';
+import { FootballCompetitiveContextModule } from '../league-results/football-competitive-context.module.js';
+import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
+import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import {
   DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
@@ -17,15 +20,18 @@ import {
  * dependencies run one way:
  *
  *   TransferAnalysisModule -> AgentModule -> FootballAnalyticsModule
+ *                          -> FootballCompetitiveContextModule
  *
  * FootballModule (PitchAPI client and ingestion, which can write) is not
- * imported anywhere on that path.
+ * imported anywhere on those paths.
  */
 @Module({
-  imports: [AgentModule],
+  imports: [AgentModule, FootballCompetitiveContextModule],
   providers: [
     TransferAnalysisService,
     SuitabilityScoringService,
+    LeagueStandingsEvidenceService,
+    CompetitiveContextAssessmentService,
     {
       provide: TRANSFER_ANALYSIS_EXECUTION_LIMITS,
       useValue: DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,

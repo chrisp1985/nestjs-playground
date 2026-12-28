@@ -8,6 +8,11 @@ import {
   SCORING_PROFILE_VERSION,
   type MetricScoringComponent,
 } from './scoring/suitability-profiles.js';
+import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
+import {
+  found,
+  storedLeague,
+} from '../../../test/support/competitive-context.fixtures.js';
 import {
   decodeTransferAnalysisResult,
   InvalidTransferAnalysisRequestError,
@@ -387,6 +392,110 @@ describe('parseTransferAnalysisResult', () => {
     });
 
     expect(() => parseTransferAnalysisResult(input)).not.toThrow();
+  });
+
+  // --- Competitive context ---------------------------------------------------
+
+  describe('competitive context', () => {
+    /** The fixture's target (league-1) and Club A, of the given league. */
+    function context(candidateLeague = 'league-1') {
+      const league = (leagueId: string) =>
+        found(
+          storedLeague(leagueId, {
+            'club-target': 'WLLLL',
+            'club-a': 'WWWWW',
+          }),
+        );
+      const scope = (clubId: string, leagueId: string) => ({
+        status: 'resolved' as const,
+        club: { clubId, name: clubId },
+        league: { leagueId, name: null },
+      });
+
+      return new CompetitiveContextAssessmentService().assess({
+        season: criteria.season,
+        target: scope('club-target', 'league-1'),
+        candidate: scope('club-a', candidateLeague),
+        standings: new Map([
+          ['league-1', league('league-1')],
+          ['league-2', league('league-2')],
+        ]),
+      });
+    }
+
+    const CONTEXT = ['recommendations', 0, 'competitiveContext'];
+
+    /** Issues after one value of a valid context is replaced. */
+    function issuesWith(path: (string | number)[], value: unknown) {
+      const changed = structuredClone(context()) as unknown as Record<
+        string,
+        unknown
+      >;
+      let target = changed;
+
+      for (const key of path.slice(0, -1)) {
+        target = target[key] as Record<string, unknown>;
+      }
+
+      target[path[path.length - 1]] = value;
+
+      return issuesOf(withValue(CONTEXT, changed)).join('\n');
+    }
+
+    it('accepts results stored without it, and adds nothing to them', () => {
+      const [parsed] =
+        parseTransferAnalysisResult(validResult()).recommendations;
+
+      expect(parsed).not.toHaveProperty('competitiveContext');
+    });
+
+    it.each(['league-1', 'league-2', 'league-unread'])(
+      'accepts an assessed context with the player in %s',
+      (leagueId) => {
+        const input = withValue(CONTEXT, context(leagueId));
+
+        expect(parseTransferAnalysisResult(input)).toEqual(input);
+      },
+    );
+
+    it.each<[(string | number)[], unknown, string]>([
+      [['season'], '2025/2026', 'must be the requested season'],
+      [['targetClub', 'club', 'clubId'], 'x', 'must be the requested club'],
+      [['candidateClub', 'club', 'clubId'], 'x', 'most recent observed club'],
+      [['evidenceAvailability'], 'partial', 'does not match the status'],
+      [
+        ['comparison', 'performance'],
+        'target_higher',
+        'must be "target_lower"',
+      ],
+      [['comparison', 'positionDifference'], 0, 'as the standings show'],
+      [
+        ['comparison'],
+        { kind: 'cross_league', summary: 'x' },
+        'must be "same_league"',
+      ],
+      [['sportingBarrier', 'status'], 'not_indicated', 'must be "possible"'],
+      [['targetClub', 'standing', 'points'], 9, 'must follow from'],
+      [['targetClub', 'standing', 'position'], 0, 'from 1 to clubsInStandings'],
+      [['targetClub', 'standing'], null, 'standing must be null exactly when'],
+      [['targetClub', 'reason'], 'lookup_failed', 'reason must be set exactly'],
+      [['targetClub', 'coverage'], null, 'coverage must be set exactly'],
+      [
+        ['targetClub', 'coverage', 'latestResultDate'],
+        null,
+        'result dates must be in order',
+      ],
+      [['limitations'], [], 'must contain from 1'],
+      [['transferProbability'], 0.4, 'unsupported fields'],
+    ])('rejects %j set to %j', (path, value, issue) => {
+      expect(issuesWith(path, value)).toContain(issue);
+    });
+
+    it('rejects an explicit null', () => {
+      expect(issuesOf(withValue(CONTEXT, null))).toEqual([
+        'recommendations[0].competitiveContext must be an object',
+      ]);
+    });
   });
 
   // --- Scores ----------------------------------------------------------------

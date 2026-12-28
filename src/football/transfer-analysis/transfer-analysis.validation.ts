@@ -51,6 +51,24 @@ import {
   type TransferAnalysisResult,
   type TransferRecommendation,
 } from './transfer-analysis.dto.js';
+import {
+  COMPETITIVE_COMPARISON_KINDS,
+  COMPETITIVE_EVIDENCE_AVAILABILITIES,
+  COMPETITIVE_EVIDENCE_GAPS,
+  COMPETITIVE_EVIDENCE_STATUSES,
+  RELATIVE_PERFORMANCES,
+  SPORTING_BARRIER_STATUSES,
+  type ClubCompetitiveEvidence,
+  type ClubStandingEvidence,
+  type CompetitiveComparison,
+  type LeagueResultsEvidence,
+  type RecommendationCompetitiveContext,
+  type SportingBarrier,
+} from './competitive-context/competitive-context.dto.js';
+import {
+  compareStandings,
+  evidenceAvailability,
+} from './competitive-context/competitive-context.rules.js';
 import { performanceMetricUnitOf } from './performance-metric-units.js';
 import {
   assessMetricEvidence,
@@ -79,6 +97,8 @@ export { performanceMetricUnitOf } from './performance-metric-units.js';
  * - a suitability score that is not the weighted sum of its breakdown;
  * - a recommendation for the target club's own player, for a position
  *   outside the request, or for a need that was not identified;
+ * - a competitive context about other clubs, or whose comparison does not
+ *   follow from its own standings;
  * - more recommendations than requested, or fewer without a reason.
  *
  * It cannot check that a value is the one a tool returned: that needs the
@@ -558,7 +578,47 @@ function checkRecommendations(
         `${field}.league.leagueId is outside the requested recruitment leagues`,
       );
     }
+
+    if (item.competitiveContext) {
+      checkContextSubjects(
+        item.competitiveContext,
+        item.mostRecentObservedClub,
+        criteria,
+        `${field}.competitiveContext`,
+        issues,
+      );
+    }
   });
+}
+
+/** The context must be about this request's club and this player's club. */
+function checkContextSubjects(
+  { season, targetClub, candidateClub }: RecommendationCompetitiveContext,
+  observed: RecommendationObservedClub,
+  criteria: TransferAnalysisCriteria,
+  field: string,
+  issues: string[],
+): void {
+  if (season !== criteria.season) {
+    issues.push(`${field}.season must be the requested season`);
+  }
+
+  if (targetClub.club?.clubId !== criteria.clubId) {
+    issues.push(`${field}.targetClub must be the requested club`);
+  }
+
+  if (
+    criteria.leagueId !== null &&
+    targetClub.league?.leagueId !== criteria.leagueId
+  ) {
+    issues.push(`${field}.targetClub must be read in the requested league`);
+  }
+
+  if (candidateClub.club?.clubId !== observed.club?.clubId) {
+    issues.push(
+      `${field}.candidateClub must be the most recent observed club, or null when that is ambiguous`,
+    );
+  }
 }
 
 // --- Tactical assessment -----------------------------------------------------
@@ -1215,7 +1275,22 @@ function recommendation(
   field: string,
   issues: string[],
 ): TransferRecommendation | null {
-  const record = exactObject(value, field, RECOMMENDATION_FIELDS, issues);
+  // Absent from results stored before the competitive context existed.
+  const hasContext =
+    typeof value === 'object' &&
+    value !== null &&
+    Object.hasOwn(value, 'competitiveContext');
+  const record:
+    | (Partial<Record<'competitiveContext', unknown>> &
+        Record<(typeof RECOMMENDATION_FIELDS)[number], unknown>)
+    | null = exactObject(
+    value,
+    field,
+    hasContext
+      ? [...RECOMMENDATION_FIELDS, 'competitiveContext' as const]
+      : RECOMMENDATION_FIELDS,
+    issues,
+  );
 
   if (!record) {
     return null;
@@ -1273,6 +1348,13 @@ function recommendation(
     0,
     issues,
   );
+  const context = hasContext
+    ? competitiveContext(
+        record.competitiveContext,
+        `${field}.competitiveContext`,
+        issues,
+      )
+    : undefined;
 
   if (statistics) {
     unique(
@@ -1295,7 +1377,8 @@ function recommendation(
     explanation !== null &&
     strengths &&
     risks &&
-    uncertainties
+    uncertainties &&
+    context !== null
     ? {
         rank,
         player: { playerId: player.playerId, name: player.name },
@@ -1310,8 +1393,537 @@ function recommendation(
         strengths,
         risks,
         uncertainties,
+        ...(context && { competitiveContext: context }),
       }
     : null;
+}
+
+// --- Competitive context -----------------------------------------------------
+
+const COMPETITIVE_CONTEXT_FIELDS = [
+  'basis',
+  'season',
+  'evidenceAvailability',
+  'targetClub',
+  'candidateClub',
+  'comparison',
+  'sportingBarrier',
+  'limitations',
+] as const;
+
+function competitiveContext(
+  value: unknown,
+  field: string,
+  issues: string[],
+): RecommendationCompetitiveContext | null {
+  const record = exactObject(value, field, COMPETITIVE_CONTEXT_FIELDS, issues);
+
+  if (!record) {
+    return null;
+  }
+
+  const basis = oneOf(
+    record.basis,
+    `${field}.basis`,
+    ['calculated_from_results'] as const,
+    issues,
+  );
+  const season = requiredId(record.season, `${field}.season`, issues);
+  const availability = oneOf(
+    record.evidenceAvailability,
+    `${field}.evidenceAvailability`,
+    COMPETITIVE_EVIDENCE_AVAILABILITIES,
+    issues,
+  );
+  const targetClub = clubCompetitiveEvidence(
+    record.targetClub,
+    `${field}.targetClub`,
+    issues,
+  );
+  const candidateClub = clubCompetitiveEvidence(
+    record.candidateClub,
+    `${field}.candidateClub`,
+    issues,
+  );
+  const comparison = competitiveComparison(
+    record.comparison,
+    `${field}.comparison`,
+    issues,
+  );
+  const sportingBarrier = barrier(
+    record.sportingBarrier,
+    `${field}.sportingBarrier`,
+    issues,
+  );
+  const limitations = textList(
+    record.limitations,
+    `${field}.limitations`,
+    1,
+    issues,
+  );
+
+  if (
+    !basis ||
+    season === null ||
+    !availability ||
+    !targetClub ||
+    !candidateClub ||
+    !comparison ||
+    !sportingBarrier ||
+    !limitations
+  ) {
+    return null;
+  }
+
+  if (availability !== evidenceAvailability(targetClub, candidateClub)) {
+    issues.push(
+      `${field}.evidenceAvailability does not match the status of the clubs`,
+    );
+  }
+
+  checkComparison(targetClub, candidateClub, comparison, field, issues);
+
+  const expected =
+    comparison.kind !== 'same_league'
+      ? 'not_assessed'
+      : comparison.performance === 'target_lower'
+        ? 'possible'
+        : 'not_indicated';
+
+  if (sportingBarrier.status !== expected) {
+    issues.push(
+      `${field}.sportingBarrier.status must be "${expected}" for this comparison`,
+    );
+  }
+
+  return {
+    basis,
+    season,
+    evidenceAvailability: availability,
+    targetClub,
+    candidateClub,
+    comparison,
+    sportingBarrier,
+    limitations,
+  };
+}
+
+/** A comparison may claim only what the two standings show. */
+function checkComparison(
+  target: ClubCompetitiveEvidence,
+  candidate: ClubCompetitiveEvidence,
+  comparison: CompetitiveComparison,
+  field: string,
+  issues: string[],
+): void {
+  const bothStanding = target.standing !== null && candidate.standing !== null;
+  const sameLeague = target.league?.leagueId === candidate.league?.leagueId;
+  const bothAvailable =
+    target.status === 'available' && candidate.status === 'available';
+  const expected = !bothStanding
+    ? 'not_compared'
+    : !sameLeague
+      ? 'cross_league'
+      : bothAvailable
+        ? 'same_league'
+        : 'not_compared';
+
+  if (comparison.kind !== expected) {
+    issues.push(
+      `${field}.comparison.kind must be "${expected}" for these clubs`,
+    );
+    return;
+  }
+
+  if (
+    comparison.kind !== 'same_league' ||
+    !target.standing ||
+    !candidate.standing
+  ) {
+    return;
+  }
+
+  const differences = compareStandings(target.standing, candidate.standing);
+
+  for (const key of [
+    'performance',
+    'positionDifference',
+    'pointsPerGameDifference',
+  ] as const) {
+    if (comparison[key] !== differences[key]) {
+      issues.push(
+        `${field}.comparison.${key} must be ${JSON.stringify(differences[key])}, as the standings show`,
+      );
+    }
+  }
+}
+
+const CLUB_COMPETITIVE_EVIDENCE_FIELDS = [
+  'status',
+  'reason',
+  'club',
+  'league',
+  'standing',
+  'coverage',
+] as const;
+
+function clubCompetitiveEvidence(
+  value: unknown,
+  field: string,
+  issues: string[],
+): ClubCompetitiveEvidence | null {
+  const record = exactObject(
+    value,
+    field,
+    CLUB_COMPETITIVE_EVIDENCE_FIELDS,
+    issues,
+  );
+
+  if (!record) {
+    return null;
+  }
+
+  // Each part is null when absent and undefined when invalid.
+  const optional = <T>(
+    part: unknown,
+    read: (part: unknown) => T | null,
+  ): T | null | undefined => (part === null ? null : (read(part) ?? undefined));
+  const status = oneOf(
+    record.status,
+    `${field}.status`,
+    COMPETITIVE_EVIDENCE_STATUSES,
+    issues,
+  );
+  const reason = optional(record.reason, (part) =>
+    oneOf(part, `${field}.reason`, COMPETITIVE_EVIDENCE_GAPS, issues),
+  );
+  const club = optional(record.club, (part) =>
+    idAndName(part, `${field}.club`, 'clubId', issues),
+  );
+  const league = optional(record.league, (part) =>
+    contextLeague(part, `${field}.league`, issues),
+  );
+  const standing = optional(record.standing, (part) =>
+    clubStanding(part, `${field}.standing`, issues),
+  );
+  const coverage = optional(record.coverage, (part) =>
+    leagueResultsEvidence(part, `${field}.coverage`, issues),
+  );
+
+  if (
+    !status ||
+    reason === undefined ||
+    club === undefined ||
+    league === undefined ||
+    standing === undefined ||
+    coverage === undefined
+  ) {
+    return null;
+  }
+
+  const unavailable = status === 'unavailable';
+  const unresolved =
+    reason === 'ambiguous_club' || reason === 'ambiguous_league';
+  const problems = [
+    (reason !== null) !== unavailable &&
+      'reason must be set exactly when the evidence is unavailable',
+    (standing === null) !== unavailable &&
+      'standing must be null exactly when the evidence is unavailable',
+    (club === null) !== (reason === 'ambiguous_club') &&
+      'club must be null exactly when it is ambiguous',
+    (league === null) !== unresolved &&
+      'league must be null exactly when the club or league is ambiguous',
+    (coverage !== null) !==
+      (!unavailable || reason === 'club_not_in_results') &&
+      "coverage must be set exactly when the league's results are stored",
+  ].filter((problem) => problem !== false);
+
+  if (problems.length > 0) {
+    issues.push(...problems.map((problem) => `${field}: ${problem}`));
+    return null;
+  }
+
+  return { status, reason, club, league, standing, coverage };
+}
+
+function contextLeague(
+  value: unknown,
+  field: string,
+  issues: string[],
+): ClubCompetitiveEvidence['league'] {
+  const record = exactObject(
+    value,
+    field,
+    ['leagueId', 'name'] as const,
+    issues,
+  );
+
+  if (!record) {
+    return null;
+  }
+
+  const leagueId = requiredId(record.leagueId, `${field}.leagueId`, issues);
+  const name =
+    record.name === null ? null : text(record.name, `${field}.name`, issues);
+
+  return leagueId === null || (record.name !== null && name === null)
+    ? null
+    : { leagueId, name };
+}
+
+const STANDING_COUNT_FIELDS = [
+  'position',
+  'clubsInStandings',
+  'played',
+  'won',
+  'drawn',
+  'lost',
+  'points',
+  'pointsBehindLeader',
+  'matchesBehindMostPlayed',
+] as const;
+
+const STANDING_FIELDS = [
+  ...STANDING_COUNT_FIELDS,
+  'sharesPosition',
+  'pointsPerGame',
+  'goalDifference',
+] as const;
+
+function clubStanding(
+  value: unknown,
+  field: string,
+  issues: string[],
+): ClubStandingEvidence | null {
+  const record = exactObject(value, field, STANDING_FIELDS, issues);
+
+  if (!record) {
+    return null;
+  }
+
+  const { maxCount } = TRANSFER_ANALYSIS_LIMITS;
+  const counts = countsOf(record, field, STANDING_COUNT_FIELDS, issues);
+  const goalDifference = boundedInteger(
+    record.goalDifference,
+    `${field}.goalDifference`,
+    -maxCount,
+    maxCount,
+    issues,
+  );
+  const pointsPerGame = boundedNumber(
+    record.pointsPerGame,
+    `${field}.pointsPerGame`,
+    0,
+    3,
+    issues,
+  );
+  const { sharesPosition } = record;
+
+  if (typeof sharesPosition !== 'boolean') {
+    issues.push(`${field}.sharesPosition must be a boolean`);
+    return null;
+  }
+
+  if (!counts || goalDifference === null || pointsPerGame === null) {
+    return null;
+  }
+
+  const { position, clubsInStandings, played, won, drawn, lost, points } =
+    counts;
+
+  if (position < 1 || position > clubsInStandings) {
+    issues.push(`${field}.position must be from 1 to clubsInStandings`);
+    return null;
+  }
+
+  if (
+    played < 1 ||
+    won + drawn + lost !== played ||
+    points !== won * 3 + drawn ||
+    Math.round((points / played) * 100) / 100 !== pointsPerGame
+  ) {
+    issues.push(
+      `${field}: played, points and pointsPerGame must follow from the matches won, drawn and lost`,
+    );
+    return null;
+  }
+
+  return { ...counts, sharesPosition, pointsPerGame, goalDifference };
+}
+
+const LEAGUE_RESULTS_FIELDS = [
+  'resultsCounted',
+  'finishedMatchesExcluded',
+  'earliestResultDate',
+  'latestResultDate',
+  'fetchedDate',
+] as const;
+
+function leagueResultsEvidence(
+  value: unknown,
+  field: string,
+  issues: string[],
+): LeagueResultsEvidence | null {
+  const record = exactObject(value, field, LEAGUE_RESULTS_FIELDS, issues);
+
+  if (!record) {
+    return null;
+  }
+
+  const counts = countsOf(
+    record,
+    field,
+    ['resultsCounted', 'finishedMatchesExcluded'] as const,
+    issues,
+  );
+  const fetchedDate = isoDate(
+    record.fetchedDate,
+    `${field}.fetchedDate`,
+    issues,
+  );
+  const [earliestResultDate, latestResultDate] = (
+    ['earliestResultDate', 'latestResultDate'] as const
+  ).map((key) =>
+    record[key] === null
+      ? null
+      : isoDate(record[key], `${field}.${key}`, issues),
+  );
+
+  if (!counts || fetchedDate === null) {
+    return null;
+  }
+
+  // Also catches a date that isoDate rejected.
+  if (
+    counts.resultsCounted > 0 !== (earliestResultDate !== null) ||
+    counts.resultsCounted > 0 !== (latestResultDate !== null) ||
+    (earliestResultDate !== null &&
+      latestResultDate !== null &&
+      earliestResultDate > latestResultDate)
+  ) {
+    issues.push(
+      `${field}: result dates must be in order, and set exactly when results are counted`,
+    );
+    return null;
+  }
+
+  return { ...counts, earliestResultDate, latestResultDate, fetchedDate };
+}
+
+function competitiveComparison(
+  value: unknown,
+  field: string,
+  issues: string[],
+): CompetitiveComparison | null {
+  const sameLeague =
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === 'same_league';
+
+  if (!sameLeague) {
+    const record = exactObject(
+      value,
+      field,
+      ['kind', 'summary'] as const,
+      issues,
+    );
+
+    if (!record) {
+      return null;
+    }
+
+    const kind = oneOf(
+      record.kind,
+      `${field}.kind`,
+      COMPETITIVE_COMPARISON_KINDS,
+      issues,
+    );
+    const summary = text(record.summary, `${field}.summary`, issues);
+
+    return kind && kind !== 'same_league' && summary !== null
+      ? { kind, summary }
+      : null;
+  }
+
+  const record = exactObject(
+    value,
+    field,
+    [
+      'kind',
+      'performance',
+      'positionDifference',
+      'pointsPerGameDifference',
+      'summary',
+    ] as const,
+    issues,
+  );
+
+  if (!record) {
+    return null;
+  }
+
+  const { maxCount } = TRANSFER_ANALYSIS_LIMITS;
+  const performance = oneOf(
+    record.performance,
+    `${field}.performance`,
+    RELATIVE_PERFORMANCES,
+    issues,
+  );
+  const positionDifference = boundedInteger(
+    record.positionDifference,
+    `${field}.positionDifference`,
+    -maxCount,
+    maxCount,
+    issues,
+  );
+  const pointsPerGameDifference = boundedNumber(
+    record.pointsPerGameDifference,
+    `${field}.pointsPerGameDifference`,
+    -3,
+    3,
+    issues,
+  );
+  const summary = text(record.summary, `${field}.summary`, issues);
+
+  return performance &&
+    positionDifference !== null &&
+    pointsPerGameDifference !== null &&
+    summary !== null
+    ? {
+        kind: 'same_league',
+        performance,
+        positionDifference,
+        pointsPerGameDifference,
+        summary,
+      }
+    : null;
+}
+
+function barrier(
+  value: unknown,
+  field: string,
+  issues: string[],
+): SportingBarrier | null {
+  const record = exactObject(
+    value,
+    field,
+    ['status', 'statement'] as const,
+    issues,
+  );
+
+  if (!record) {
+    return null;
+  }
+
+  const status = oneOf(
+    record.status,
+    `${field}.status`,
+    SPORTING_BARRIER_STATUSES,
+    issues,
+  );
+  const statement = text(record.statement, `${field}.statement`, issues);
+
+  return status && statement !== null ? { status, statement } : null;
 }
 
 function idAndName<Id extends string>(

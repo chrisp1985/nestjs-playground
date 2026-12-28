@@ -147,8 +147,18 @@ export function buildClubContext(
     stored: StoredLeagueResults,
     clubId: string,
 ): ClubCompetitiveContext {
-    const { league, season, basis, snapshot, coverage, standings } =
-        buildCalculatedStandings(stored);
+    return clubContextFrom(buildCalculatedStandings(stored), clubId);
+}
+
+/**
+ * One club's context from standings already calculated, so that several clubs
+ * of a league need only one read. Pure.
+ */
+export function clubContextFrom(
+    calculated: CalculatedLeagueStandings,
+    clubId: string,
+): ClubCompetitiveContext {
+    const { league, season, basis, snapshot, coverage, standings } = calculated;
     const standing = standings.find((row) => row.clubId === clubId);
 
     return {

@@ -1,3 +1,4 @@
+import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
 import type { ObservedClub } from '../recruitment/transfer-candidate.dto.js';
 import type {
   ObservedPosition,
@@ -13,9 +14,10 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
  *
  * The result is assembled from the four read-only football tools (player
  * statistics, squad analysis, team tactical profile, transfer candidate
- * search). Everything in it is OBSERVED evidence from locally ingested
+ * search) and, for each recommendation's competitive context, from stored
+ * league results. Everything in it is OBSERVED evidence from locally ingested
  * matches: there is no field for contracts, wages, transfer valuations or
- * availability, because no tool provides them and they must not be invented.
+ * availability, because no source provides them and they must not be invented.
  *
  * As everywhere in the football domain, `null` means "not reported" and is
  * never used for zero; zero is never used for "not reported".
@@ -320,6 +322,12 @@ export interface TransferRecommendation {
   strengths: string[];
   risks: string[];
   uncertainties: string[];
+  /**
+   * The clubs' calculated league standings. Informative only: it plays no
+   * part in `suitability` or `rank`. Set on every new recommendation; absent
+   * from results stored before it was introduced.
+   */
+  competitiveContext?: RecommendationCompetitiveContext;
 }
 
 // --- Result ------------------------------------------------------------------

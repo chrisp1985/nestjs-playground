@@ -1,4 +1,5 @@
 import { inspect } from 'node:util';
+import { Logger } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentLlmRequest,
@@ -38,6 +39,11 @@ import type {
   TeamTacticalRepository,
 } from '../tactics/team-tactical.repository.js';
 import { TeamTacticalService } from '../tactics/team-tactical.service.js';
+import { ClubCompetitiveContextService } from '../league-results/club-competitive-context.service.js';
+import type { LeagueResultsReadRepository } from '../league-results/league-results-read.repository.js';
+import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
+import { storedLeague } from '../../../test/support/competitive-context.fixtures.js';
+import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import type {
   DraftCandidate,
@@ -444,8 +450,13 @@ function setup(
     pool?: PoolPlayer[];
     structuredOutput?: boolean;
     promptCaching?: boolean;
+    findLeagueResults?: LeagueResultsReadRepository['findLeagueResults'];
   } = {},
 ) {
+  // No league results are stored unless a test provides them.
+  const findLeagueResults = vi.fn<
+    LeagueResultsReadRepository['findLeagueResults']
+  >(options.findLeagueResults ?? (async () => null));
   const tacticalRepository = {
     loadEvidence: vi.fn<TeamTacticalRepository['loadEvidence']>(
       async ({ clubId }) => (clubId === HOME ? tacticalEvidence() : null),
@@ -544,6 +555,12 @@ function setup(
   const service = new TransferAnalysisService(
     agent,
     scoring,
+    new LeagueStandingsEvidenceService(
+      new ClubCompetitiveContextService({
+        findLeagueResults,
+      } as unknown as LeagueResultsReadRepository),
+    ),
+    new CompetitiveContextAssessmentService(),
     DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
     options.structuredOutput,
     options.promptCaching,
@@ -574,6 +591,7 @@ function setup(
     scoring,
     candidateRepository,
     playerRepository,
+    findLeagueResults,
   };
 }
 
@@ -1520,6 +1538,180 @@ describe('TransferAnalysisService', () => {
   });
 });
 
+describe('competitive context of recommendations', () => {
+  const proposals = [
+    proposal('p_archer', 'Alex Archer'),
+    proposal('p_brook', 'Ben Brook'),
+    proposal('p_cole', 'Carl Cole'),
+  ];
+  const STEPS = [...CLUB_STEPS, search()];
+  const request = { ...REQUEST, recommendationCount: 3 };
+  const leagues: LeagueResultsReadRepository['findLeagueResults'] = async (
+    leagueId,
+  ) =>
+    leagueId === HOME_LEAGUE
+      ? storedLeague(HOME_LEAGUE, { [HOME]: 'WLLLL', c_p_archer: 'WWWWW' })
+      : leagueId === 'l_1'
+        ? storedLeague('l_1', { c_p_archer: 'WWWWW', c_p_cole: 'DDDDD' })
+        : null;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('reads each distinct league once, after the agent, however many candidates share it', async () => {
+    const { analyse, findLeagueResults, requests } = setup({
+      findLeagueResults: leagues,
+    });
+    const { result } = await analyse(STEPS, draft(proposals), request);
+
+    expect(result.recommendations).toHaveLength(3);
+    // Archer and Cole share l_1; the recruiting club serves all three.
+    expect(findLeagueResults.mock.calls.toSorted()).toEqual([
+      ['l_1', SEASON],
+      ['l_2', SEASON],
+      [HOME_LEAGUE, SEASON],
+    ]);
+    expect(JSON.stringify(requests)).not.toContain('pointsPerGame');
+  });
+
+  it('reports each candidate club, and missing snapshots, in a valid result', async () => {
+    const { analyse } = setup({ findLeagueResults: leagues });
+    const { result } = await analyse(STEPS, draft(proposals), request);
+    const contexts = new Map(
+      result.recommendations.map((item) => [
+        item.player.playerId,
+        item.competitiveContext,
+      ]),
+    );
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(contexts.get('p_archer')).toMatchObject({
+      evidenceAvailability: 'complete',
+      targetClub: { club: { clubId: HOME, name: 'Home FC' } },
+      candidateClub: { standing: { pointsPerGame: 3 } },
+      comparison: { kind: 'cross_league' },
+      sportingBarrier: { status: 'not_assessed' },
+    });
+    expect(contexts.get('p_brook')).toMatchObject({
+      evidenceAvailability: 'partial',
+      candidateClub: { reason: 'no_stored_results' },
+      comparison: { kind: 'not_compared' },
+    });
+  });
+
+  it('compares a candidate from the same league', async () => {
+    const { analyse, findLeagueResults } = setup({
+      findLeagueResults: leagues,
+      pool: POOL.map((item) => ({ ...item, leagueId: HOME_LEAGUE })),
+    });
+    const { result } = await analyse(
+      [...CLUB_STEPS, search({ leagueIds: [HOME_LEAGUE] })],
+      draft([proposals[0]]),
+      {
+        ...REQUEST,
+        recruitmentLeagueIds: [HOME_LEAGUE],
+        recommendationCount: 1,
+      },
+    );
+
+    expect(findLeagueResults).toHaveBeenCalledTimes(1);
+    expect(result.recommendations[0].competitiveContext).toMatchObject({
+      comparison: { kind: 'same_league', performance: 'target_lower' },
+      sportingBarrier: { status: 'possible' },
+    });
+  });
+
+  it('chooses no club for a candidate with an ambiguous one', async () => {
+    const { analyse, candidateRepository, findLeagueResults } = setup({
+      findLeagueResults: leagues,
+    });
+
+    candidateRepository.search.mockImplementation(async ({ criteria }) => {
+      const evidence = searchEvidence(
+        criteria.leagueIds,
+        criteria.excludeClubId,
+        [POOL[0]],
+      );
+      const [appearance] = evidence.recentAppearances;
+
+      return {
+        ...evidence,
+        recentAppearances: [
+          appearance,
+          {
+            ...appearance,
+            matchId: 'other',
+            clubId: 'c_other',
+            clubName: 'Other',
+          },
+        ],
+      };
+    });
+
+    const { result } = await analyse(STEPS, draft([proposals[0]]), {
+      ...REQUEST,
+      recommendationCount: 1,
+    });
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(result.recommendations[0]).toMatchObject({
+      mostRecentObservedClub: { status: 'ambiguous' },
+      competitiveContext: {
+        candidateClub: { reason: 'ambiguous_club', club: null },
+        sportingBarrier: { status: 'not_assessed' },
+      },
+    });
+    expect(findLeagueResults.mock.calls).toEqual([[HOME_LEAGUE, SEASON]]);
+  });
+
+  it('changes nothing else in the result, whatever the standings are', async () => {
+    vi.spyOn(Logger.prototype, 'error').mockReturnValue();
+
+    const results = await Promise.all(
+      [
+        leagues,
+        undefined,
+        async () => {
+          throw new Error('connection refused');
+        },
+      ].map(async (findLeagueResults) => {
+        const { analyse } = setup({ findLeagueResults });
+
+        return (await analyse(STEPS, draft(proposals), request)).result;
+      }),
+    );
+    const [full, none, failed] = results.map((result) => ({
+      ...result,
+      recommendations: result.recommendations.map(
+        ({ competitiveContext: _context, ...item }) => item,
+      ),
+    }));
+
+    expect(none).toEqual(full);
+    expect(failed).toEqual(full);
+    expect(
+      results[2].recommendations[0].competitiveContext?.targetClub.reason,
+    ).toBe('lookup_failed');
+  });
+
+  it('reads no standings when there is nothing to recommend', async () => {
+    const { analyse, findLeagueResults } = setup({
+      findLeagueResults: leagues,
+    });
+
+    await analyse(
+      STEPS,
+      draft([], {
+        shortfallReason: 'None fits.',
+        missingEvidence: ['Suitable strikers.'],
+      }),
+    );
+
+    expect(findLeagueResults).not.toHaveBeenCalled();
+  });
+});
+
 describe('transfer analysis execution limits', () => {
   it('budgets the tool calls the iterations allow', () => {
     expect(toolCallBudget(DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS)).toBe(23);
@@ -1565,6 +1757,8 @@ describe('transfer analysis execution limits', () => {
         new TransferAnalysisService(
           { run: vi.fn() },
           new SuitabilityScoringService(),
+          { gather: vi.fn() },
+          new CompetitiveContextAssessmentService(),
           { ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS, timeoutMs: 600_000 },
         ),
     ).toThrow(/processing lease/);

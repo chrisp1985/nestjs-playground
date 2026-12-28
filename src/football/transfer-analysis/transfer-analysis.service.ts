@@ -10,6 +10,9 @@ import {
   TRANSFER_ANALYSIS_SYSTEM_PROMPT,
   transferAnalysisUserPrompt,
 } from './prompts/transfer-analysis.prompt.js';
+import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
+import { competitiveContextLeagueIds } from './competitive-context/competitive-context.scope.js';
+import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
 import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { decodeTransferAnalysisDraft } from './transfer-analysis-draft.validation.js';
@@ -67,7 +70,11 @@ export interface TransferAnalysisRun {
  * tools really returned, scores it and builds the report:
  *
  *   request -> agent run -> draft (structure checked) -> evidence verified
- *           -> candidates scored and ranked -> result (validated)
+ *           -> league standings read -> candidates scored and ranked
+ *           -> result (validated)
+ *
+ * The standings give each recommendation its competitive context. They are
+ * not shown to the agent and do not affect scores or ranking.
  *
  * The draft is requested as structured output (see
  * transfer-analysis-draft.schema.ts), which makes a malformed draft unlikely
@@ -86,6 +93,13 @@ export class TransferAnalysisService {
     private readonly agent: Pick<AgentOrchestrationService, 'run'>,
     @Inject(SuitabilityScoringService)
     private readonly scoring: Pick<SuitabilityScoringService, 'score'>,
+    @Inject(LeagueStandingsEvidenceService)
+    private readonly standings: Pick<LeagueStandingsEvidenceService, 'gather'>,
+    @Inject(CompetitiveContextAssessmentService)
+    private readonly competitiveContext: Pick<
+      CompetitiveContextAssessmentService,
+      'assess'
+    >,
     @Inject(TRANSFER_ANALYSIS_EXECUTION_LIMITS)
     private readonly limits: TransferAnalysisExecutionLimits,
     @Optional()
@@ -123,11 +137,18 @@ export class TransferAnalysisService {
       onEvent,
     );
     const draft = decodeTransferAnalysisDraft(run.response, criteria);
+    // Read here so that the assembly stays free of I/O.
+    const standings = await this.standings.gather(
+      criteria.season,
+      competitiveContextLeagueIds(criteria, draft, run),
+    );
     const result = assembleTransferAnalysis({
       criteria,
       draft,
       run,
       scoring: this.scoring,
+      standings,
+      competitiveContext: this.competitiveContext,
     });
 
     return { result: parseTransferAnalysisResult(result), usage: run.usage };

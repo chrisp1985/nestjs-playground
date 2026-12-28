@@ -5,6 +5,13 @@ import type {
 } from '../recruitment/transfer-candidate.dto.js';
 import { SMALL_SAMPLE_MATCHES } from '../recruitment/transfer-candidate.service.js';
 import type { ObservedPosition } from '../squad/position-mapping.js';
+import type { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
+import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
+import {
+  candidateClubScope,
+  targetClubScope,
+} from './competitive-context/competitive-context.scope.js';
+import type { LeagueStandingsEvidence } from './competitive-context/league-standings-evidence.service.js';
 import { readPerformanceStatistic } from './performance-statistics.js';
 import { scoringProfileFor } from './scoring/suitability-profiles.js';
 import type {
@@ -44,7 +51,8 @@ import { TRANSFER_ANALYSIS_LIMITS } from './transfer-analysis.validation.js';
  * Builds a TransferAnalysisResult from a validated draft and the evidence of
  * the run that produced it. Pure and deterministic. The draft contributes
  * judgement and prose; every figure, name, score and count comes from the
- * original service results or is calculated here.
+ * original service results or is calculated here. League standings are read
+ * by the caller beforehand.
  *
  * The caller validates the result with parseTransferAnalysisResult.
  */
@@ -54,6 +62,9 @@ export interface AssemblyInput {
   draft: TransferAnalysisDraft;
   run: AgentRunEvidence;
   scoring: Pick<SuitabilityScoringService, 'score'>;
+  /** Standings of the leagues given by competitiveContextLeagueIds. */
+  standings: LeagueStandingsEvidence;
+  competitiveContext: Pick<CompetitiveContextAssessmentService, 'assess'>;
 }
 
 /** A proposal that was verified and scored. */
@@ -68,6 +79,8 @@ export function assembleTransferAnalysis({
   draft,
   run,
   scoring,
+  standings,
+  competitiveContext,
 }: AssemblyInput): TransferAnalysisResult {
   const club = collectClubEvidence(criteria, run);
   const searches = qualifyingSearches(criteria, run);
@@ -89,7 +102,19 @@ export function assembleTransferAnalysis({
 
   checkSummary(draft, run, selected);
 
-  const recommendations = selected.map(recommendation);
+  // After selection, so that the context cannot influence it.
+  const contextOf = (candidate: TransferCandidate) =>
+    club.status === 'available'
+      ? competitiveContext.assess({
+          season: criteria.season,
+          target: targetClubScope(criteria, club),
+          candidate: candidateClubScope(candidate),
+          standings,
+        })
+      : undefined;
+  const recommendations = selected.map((item, index) =>
+    recommendation(item, index, contextOf(item.candidate)),
+  );
   const provided = recommendations.length;
 
   return {
@@ -283,6 +308,7 @@ export function compareCandidates(
 function recommendation(
   { proposal, candidate, scored }: EligibleCandidate,
   index: number,
+  competitiveContext: RecommendationCompetitiveContext | undefined,
 ): TransferRecommendation {
   const recent = candidate.mostRecentObservedClub;
   const clubReference = ({ clubId, name }: ObservedClub) => ({ clubId, name });
@@ -318,6 +344,7 @@ function recommendation(
     strengths: proposal.strengths,
     risks: proposal.risks,
     uncertainties: proposal.uncertainties,
+    ...(competitiveContext && { competitiveContext }),
   };
 }
 

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { envValidationSchema } from '../../config/env.validation.js';
-import { enabledUnlessFalse } from './transfer-analysis.module.js';
+import { FootballModule } from '../football.module.js';
+import { FootballCompetitiveContextModule } from '../league-results/football-competitive-context.module.js';
+import { PitchApiClient } from '../providers/pitch-api.client.js';
+import {
+  enabledUnlessFalse,
+  TransferAnalysisModule,
+} from './transfer-analysis.module.js';
 
 const REQUIRED_ENV = {
   DB_HOST: 'localhost',
@@ -10,6 +16,34 @@ const REQUIRED_ENV = {
   DOCUMENT_INGESTION_QUEUE_URL: 'https://sqs.example.com/documents',
   AGENT_EXECUTION_QUEUE_URL: 'https://sqs.example.com/agent',
 };
+
+describe('TransferAnalysisModule', () => {
+  /** Every module reachable through static imports. */
+  function reachable(module: object, seen = new Set<object>()): Set<object> {
+    if (!seen.has(module)) {
+      seen.add(module);
+
+      for (const imported of Reflect.getMetadata('imports', module) ?? []) {
+        if (typeof imported === 'function') {
+          reachable(imported, seen);
+        }
+      }
+    }
+
+    return seen;
+  }
+
+  it('reuses the read-only competitive context, never PitchAPI ingestion', () => {
+    const modules = reachable(TransferAnalysisModule);
+    const providers = [...modules].flatMap(
+      (module) => Reflect.getMetadata('providers', module) ?? [],
+    );
+
+    expect(modules).toContain(FootballCompetitiveContextModule);
+    expect(modules).not.toContain(FootballModule);
+    expect(providers).not.toContain(PitchApiClient);
+  });
+});
 
 describe('transfer analysis switches', () => {
   it.each([
