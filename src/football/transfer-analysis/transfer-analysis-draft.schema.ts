@@ -1,4 +1,6 @@
+import { CANDIDATE_METRIC_IDS } from '../recruitment/candidate-metrics.js';
 import { OBSERVED_POSITIONS } from '../squad/position-mapping.js';
+import { TEAM_TACTICAL_METRIC_IDS } from '../tactics/team-tactical-metrics.js';
 import type {
   DraftObservation,
   DraftSquadNeed,
@@ -21,10 +23,12 @@ import { POSITIONS_OR_UNKNOWN } from './transfer-analysis.validation.js';
  * It uses only what Anthropic's structured outputs support: every object
  * lists all of its keys as required, with additionalProperties false; unions
  * use anyOf; minItems is 0 or 1; there are no maxItems, length or numeric
- * bounds. Everything the schema cannot express (list sizes,
- * uniqueness, metric ids, measure-to-method rules, cross-field rules) is still enforced by transfer-analysis-draft.validation.ts, and references
- * are still verified against the run's evidence. The schema reduces malformed
- * drafts; it is not a substitute for validation.
+ * bounds. Metric ids are enums taken from the metric catalogues. Everything
+ * the schema cannot express (list sizes, uniqueness, measure-to-method rules,
+ * cross-field rules) is enforced by transfer-analysis-draft.validation.ts,
+ * which also checks the metric ids again, and references are still verified
+ * against the run's evidence. The schema reduces malformed drafts; it is not a
+ * substitute for validation.
  *
  * Kept in step with the DTO by the `satisfies` key lists below and by
  * transfer-analysis-draft.schema.spec.ts.
@@ -63,8 +67,8 @@ type ReferenceProperties<Kind extends EvidenceReference['kind']> = Record<
 
 const teamMetricReference: ReferenceProperties<'team_metric'> = {
   kind: { type: 'string', const: 'team_metric' },
-  /** `category.metric`; checked against the team metric catalogue. */
-  metric: text,
+  /** `category.metric`, from the team metric catalogue. */
+  metric: stringEnum(TEAM_TACTICAL_METRIC_IDS),
   measure: stringEnum(TEAM_METRIC_MEASURES),
 };
 
@@ -81,8 +85,8 @@ const positionUsageReference: ReferenceProperties<'position_usage'> = {
 const playerMetricReference: ReferenceProperties<'player_metric'> = {
   kind: { type: 'string', const: 'player_metric' },
   playerId: text,
-  /** A candidate metric id; checked against the catalogue. */
-  metric: text,
+  /** From the candidate metric catalogue. */
+  metric: stringEnum(CANDIDATE_METRIC_IDS),
 };
 
 const observation: Record<keyof DraftObservation, JsonSchema> = {

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import {
+  CANDIDATE_METRIC_IDS,
+  CANDIDATE_METRICS,
+} from '../recruitment/candidate-metrics.js';
 import { OBSERVED_POSITIONS } from '../squad/position-mapping.js';
+import { TEAM_TACTICAL_METRICS } from '../tactics/team-tactical-metrics.js';
 import { TRANSFER_ANALYSIS_SYSTEM_PROMPT as PROMPT } from './prompts/transfer-analysis.prompt.js';
 import type { TransferAnalysisDraft } from './transfer-analysis-draft.dto.js';
 import { TRANSFER_ANALYSIS_DRAFT_SCHEMA as SCHEMA } from './transfer-analysis-draft.schema.js';
@@ -7,7 +12,10 @@ import {
   InvalidTransferAnalysisDraftError,
   parseTransferAnalysisDraft,
 } from './transfer-analysis-draft.validation.js';
-import { EVIDENCE_KINDS } from './transfer-analysis.validation.js';
+import {
+  EVIDENCE_KINDS,
+  teamMetricMethod,
+} from './transfer-analysis.validation.js';
 
 type Schema = Record<string, unknown>;
 
@@ -157,6 +165,16 @@ function objectAt(path: string): Schema {
   return node![1];
 }
 
+/** The metric ids the schema offers for one kind of evidence reference. */
+function metricEnum(kind: 'player_metric' | 'team_metric'): string[] {
+  const variants = objectAt('#/$defs/evidenceReference').anyOf as Schema[];
+  const properties = variants
+    .map((variant) => variant.properties as Record<string, Schema>)
+    .find((candidate) => candidate.kind.const === kind)!;
+
+  return properties.metric.enum as string[];
+}
+
 describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
   describe('provider compatibility', () => {
     it('uses only supported keywords', () => {
@@ -265,6 +283,54 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
       ).toEqual(['assessed', 'insufficient_evidence']);
     });
 
+    it('restricts player metrics to exactly the candidate metric catalogue', () => {
+      const ids = metricEnum('player_metric');
+
+      expect(ids).toEqual([...CANDIDATE_METRIC_IDS]);
+      expect(ids).toEqual([...CANDIDATE_METRICS.keys()]);
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('restricts team metrics to exactly the tactical metric catalogue', () => {
+      const ids = metricEnum('team_metric');
+
+      expect(ids).toEqual(
+        Object.entries(TEAM_TACTICAL_METRICS).flatMap(([category, metrics]) =>
+          Object.keys(metrics).map((key) => `${category}.${key}`),
+        ),
+      );
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('offers only metric ids that the runtime validation accepts', () => {
+      const evidence = [
+        ...metricEnum('player_metric').map((metric) => ({
+          kind: 'player_metric' as const,
+          playerId: 'p_1',
+          metric,
+        })),
+        ...metricEnum('team_metric').map((metric) => ({
+          kind: 'team_metric' as const,
+          metric,
+          measure:
+            teamMetricMethod(metric) === 'sum'
+              ? ('total' as const)
+              : ('value' as const),
+        })),
+      ];
+
+      for (const reference of evidence) {
+        const draft = exampleDraft();
+
+        draft.squadNeeds[0].evidence = [reference];
+
+        expect(conformance(draft, SCHEMA), reference.metric).toEqual([]);
+        expect(parseTransferAnalysisDraft(draft, { positions: null })).toEqual(
+          draft,
+        );
+      }
+    });
+
     it('accepts both example drafts of the prompt', () => {
       const drafts = exampleDrafts();
 
@@ -286,6 +352,24 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
 
       expect(conformance(draft, SCHEMA)).toEqual([
         '$.squadNeeds[0].search is not allowed',
+      ]);
+    });
+
+    it.each([
+      { kind: 'player_metric', playerId: 'p_1', metric: 'per90.goals' },
+      { kind: 'player_metric', playerId: 'p_1', metric: 'totals.goals' },
+      { kind: 'player_metric', playerId: 'p_1', metric: 'goals' },
+      { kind: 'player_metric', playerId: 'p_1', metric: 'passing.passes' },
+      { kind: 'team_metric', metric: 'passAccuracy', measure: 'value' },
+      { kind: 'team_metric', metric: 'passing.flair', measure: 'value' },
+      { kind: 'team_metric', metric: 'goals.per90', measure: 'value' },
+    ])('rejects the unsupported metric id of %j', (reference) => {
+      const draft = exampleDraft();
+
+      draft.squadNeeds[0].evidence[0] = reference as never;
+
+      expect(conformance(draft, SCHEMA)).toEqual([
+        '$.squadNeeds[0].evidence[0] matches no anyOf option',
       ]);
     });
 

@@ -134,7 +134,10 @@ export class SquadAnalysisTool implements AgentTool {
             `${OBSERVED_CLUB_EXPLANATION} ${OBSERVED_POSITION_EXPLANATION} ` +
             `Mapped positions: ${OBSERVED_POSITIONS.join(', ')}. ` +
             'minutesPlayed.total is null when no appearance reported minutes ' +
-            `(never zero in its place). ${STANDING_LIMITATIONS_NOTE} ` +
+            '(never zero in its place). In observedSquad[].appearances, ' +
+            'matches, starts and minutesPlayed.total have the player metric ' +
+            'ids appearances, starts and minutesPlayed. ' +
+            `${STANDING_LIMITATIONS_NOTE} ` +
             'Fails with not_found for an unknown clubId; a known club ' +
             'without ingested matches in scope returns an empty analysis ' +
             'with a no_ingested_matches limitation.',

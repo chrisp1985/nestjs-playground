@@ -106,6 +106,9 @@ describe('SquadAnalysisTool', () => {
         expect(tool.definition.description).toMatch(
             /not natural, preferred or registered positions/,
         );
+        expect(tool.definition.description).toContain(
+            'player metric ids appearances, starts and minutesPlayed.',
+        );
     });
 
     it('dispatches to the squad analysis service', async () => {

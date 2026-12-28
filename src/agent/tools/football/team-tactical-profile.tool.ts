@@ -33,6 +33,7 @@ import {
     round,
     splitLimitations,
     STANDING_LIMITATIONS_NOTE,
+    TEAM_METRIC_ID_NOTE,
 } from './football-tool-format.js';
 import {
     idSchema,
@@ -138,7 +139,8 @@ export class TeamTacticalProfileTool implements AgentTool {
             'above; its fields follow from the method: sum {total, ' +
             'perMatch}, weighted_mean {value, weightTotal}, ' +
             'mean_of_match_values {value}, pooled_ratio {value, ' +
-            'numeratorTotal, denominatorTotal, meanOfMatchValues}. Methods: ' +
+            'numeratorTotal, denominatorTotal, meanOfMatchValues}. ' +
+            `${TEAM_METRIC_ID_NOTE} Methods: ` +
             `${AGGREGATION_METHODS_NOTE} Null means not reported (not ` +
             'zero); derived decimals are rounded to 3 places; dates are UTC ' +
             `kick-off dates. ${TACTICAL_COVERAGE_NOTE} ` +

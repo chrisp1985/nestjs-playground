@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TransferAnalysisDraft } from './transfer-analysis-draft.dto.js';
+import { describeTransferAnalysisFailure } from './transfer-analysis.run.js';
 import {
   decodeTransferAnalysisDraft,
   InvalidTransferAnalysisDraftError,
@@ -398,5 +399,100 @@ describe('tactical limitations returned as strings (first live run)', () => {
     };
 
     expect(parseTransferAnalysisDraft(corrected, criteria)).toEqual(corrected);
+  });
+});
+
+/*
+ * Regression: a live striker analysis cited player metrics by their path in
+ * the compact tool result (per90.goals) instead of their id (goals.per90).
+ * Such a draft must stay rejected, never be translated, and say which ids
+ * were wrong.
+ */
+describe('metric ids given as tool result paths (live striker run)', () => {
+  const strikerNeed = (metrics: string[]) =>
+    validDraft({
+      squadNeeds: [
+        {
+          position: 'striker',
+          priority: 'high',
+          rationale: 'One player made every start.',
+          roleDescription: 'Leads the line.',
+          evidence: [
+            { kind: 'position_usage', position: 'striker' },
+            ...metrics.map((metric) => ({
+              kind: 'player_metric' as const,
+              playerId: 'p_own',
+              metric,
+            })),
+          ],
+        },
+      ],
+    });
+  const playerIssue = (index: number, quoted: string) =>
+    `squadNeeds[0].evidence[${index}].metric must be a supported metric id, not ${quoted} (e.g. "goals.per90", "passAccuracy", "minutesPlayed")`;
+
+  it('rejects the paths, naming each', () => {
+    expect(issuesOf(strikerNeed(['per90.goals', 'totals.goals']))).toEqual([
+      playerIssue(1, '"per90.goals"'),
+      playerIssue(2, '"totals.goals"'),
+    ]);
+  });
+
+  it('accepts the canonical ids unchanged', () => {
+    const draft = strikerNeed(['goals.per90', 'goals.total', 'passAccuracy']);
+
+    expect(parseTransferAnalysisDraft(draft, criteria)).toEqual(draft);
+  });
+
+  it.each([
+    ['Goals.per90', '"Goals.per90"'],
+    [' goals.per90', '" goals.per90"'],
+    ['', '""'],
+    ['a"b\\c', '"a\\"b\\\\c"'],
+    ['x\n\u001b[31m\u007f', '"x\\u000a\\u001b[31m\\u007f"'],
+    ['\u202egoals\u2028', '"\\u202egoals\\u2028"'],
+    ['\u{1f600}', '"\\ud83d\\ude00"'],
+    ['x'.repeat(48), `"${'x'.repeat(48)}"`],
+    ['x'.repeat(100_000), `"${'x'.repeat(48)}…"`],
+    // Bounded once escaped, without cutting an escape in half.
+    ['\n'.repeat(100), `"${'\\u000a'.repeat(8)}…"`],
+    [null, 'null'],
+    [42, 'a value of type number'],
+    [['goals.per90'], 'an array'],
+    [{ secret: 'x' }, 'a value of type object'],
+  ])('quotes the rejected player metric %j safely', (metric, quoted) => {
+    expect(issuesOf(strikerNeed([metric as string]))).toEqual([
+      playerIssue(1, quoted),
+    ]);
+  });
+
+  it('quotes a rejected team metric the same way', () => {
+    expect(
+      issuesOf(withValue([...EVIDENCE, 'metric'], 'metrics.passing\n')),
+    ).toEqual([
+      'tacticalAssessment.characteristics[0].evidence[0].metric must be a team metric id as category.metric, not "metrics.passing\\u000a" (e.g. "passing.passAccuracy", "defending.ppda")',
+    ]);
+  });
+
+  it('keeps the rejected ids in the shortened run failure message', () => {
+    const long = 'z'.repeat(500);
+    const draft = strikerNeed(['per90.goals', long]);
+    draft.tacticalAssessment.characteristics[0].evidence[0] = {
+      kind: 'team_metric',
+      metric: long,
+      measure: 'value',
+    };
+
+    try {
+      parseTransferAnalysisDraft(draft, criteria);
+    } catch (error) {
+      const message = describeTransferAnalysisFailure(error)!;
+
+      expect(message).toContain('"per90.goals"');
+      expect(message.split(`"${'z'.repeat(48)}…"`)).toHaveLength(3);
+      return;
+    }
+
+    throw new Error('Expected the draft to be rejected');
   });
 });

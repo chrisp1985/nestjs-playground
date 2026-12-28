@@ -140,6 +140,16 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
     expect(named.length).toBeLessThanOrEqual(3);
   });
 
+  it('maps tool result paths to canonical metric ids', () => {
+    expect(TEXT).toContain(
+      'Result per90.goals has id goals.per90 and totals.goals has id goals.total',
+    );
+    expect(TEXT).toContain(
+      'metrics.passing.passes.perMatch is metric passing.passes with measure per_match',
+    );
+    expect(TEXT).toContain('An unsupported id fails the analysis.');
+  });
+
   it('has no unresolved interpolation', () => {
     expect(PROMPT).not.toMatch(/undefined|\[object Object\]|\$\{/);
   });

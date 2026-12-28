@@ -92,6 +92,7 @@ import {
   isoDate,
   list,
   nullableNumber,
+  quoteRejected,
   text,
   textList,
   TRANSFER_ANALYSIS_LIMITS,
@@ -110,6 +111,7 @@ export { performanceMetricUnitOf } from './performance-metric-units.js';
 export {
   exactObject,
   list,
+  quoteRejected,
   text,
   textList,
   TRANSFER_ANALYSIS_LIMITS,
@@ -1204,7 +1206,7 @@ export function teamMetricReference(
 
   if (!method) {
     issues.push(
-      `${field}.metric must be a team metric id as category.metric (e.g. "passing.passAccuracy", "defending.ppda")`,
+      `${field}.metric must be a team metric id as category.metric, not ${quoteRejected(record.metric)} (e.g. "passing.passAccuracy", "defending.ppda")`,
     );
   }
 

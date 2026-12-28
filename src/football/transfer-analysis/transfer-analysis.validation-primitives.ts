@@ -33,7 +33,46 @@ export const TRANSFER_ANALYSIS_LIMITS = {
   weightTolerance: 1e-9,
   /** Allowed rounding of a formation proportion. */
   proportionTolerance: 1e-3,
+  /** Bound on a rejected value quoted in an issue, once escaped. */
+  maxQuotedLength: 48,
 } as const;
+
+/**
+ * A rejected value, for an issue that is logged, stored and shown. Strings are
+ * quoted, with everything but printable ASCII escaped (so no line breaks,
+ * terminal sequences or bidirectional overrides), and cut to
+ * `maxQuotedLength`. Any other value is only named by its type.
+ */
+export function quoteRejected(value: unknown): string {
+  if (typeof value !== 'string') {
+    if (value === null) return 'null';
+
+    return Array.isArray(value)
+      ? 'an array'
+      : `a value of type ${typeof value}`;
+  }
+
+  let quoted = '';
+
+  // By UTF-16 unit, stopping at the bound however long the value is.
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value[index];
+    const escaped = /[\x20-\x7e]/.test(unit)
+      ? unit.replace(/["\\]/, '\\$&')
+      : `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`;
+
+    if (
+      quoted.length + escaped.length >
+      TRANSFER_ANALYSIS_LIMITS.maxQuotedLength
+    ) {
+      return `"${quoted}…"`;
+    }
+
+    quoted += escaped;
+  }
+
+  return `"${quoted}"`;
+}
 
 /** A plain object with exactly these fields: none missing, none extra. */
 export function exactObject<K extends string>(

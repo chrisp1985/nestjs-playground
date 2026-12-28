@@ -174,6 +174,13 @@ export const TEAM_TACTICAL_METRICS = {
 
 export type TacticalCategory = keyof typeof TEAM_TACTICAL_METRICS;
 
+/** Every team metric id, as `category.metric`, e.g. `passing.passAccuracy`. */
+export const TEAM_TACTICAL_METRIC_IDS: readonly string[] = Object.entries(
+  TEAM_TACTICAL_METRICS,
+).flatMap(([category, metrics]) =>
+  Object.keys(metrics).map((key) => `${category}.${key}`),
+);
+
 export const AGGREGATION_METHOD_DESCRIPTIONS: Readonly<
   Record<TeamMetricMethod, string>
 > = {

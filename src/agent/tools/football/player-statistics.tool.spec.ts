@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CANDIDATE_METRIC_IDS } from '../../../football/recruitment/candidate-metrics.js';
 import {
     emptyPlayerAggregate,
     type PlayerAggregate,
@@ -11,6 +12,7 @@ import {
 } from '../../../football/statistics/player-metrics.js';
 import { PlayerStatisticsService } from '../../../football/statistics/player-statistics.service.js';
 import { AgentToolError } from '../../types/agent-tool-error.js';
+import { PLAYER_METRIC_ID_NOTE } from './football-tool-format.js';
 import { PlayerStatisticsTool } from './player-statistics.tool.js';
 
 const SEASON = '2026/2027';
@@ -118,6 +120,30 @@ describe('PlayerStatisticsTool', () => {
         expect(tool.definition.description).toMatch(
             /does not establish current registration/,
         );
+    });
+
+    it('documents how result paths map to canonical metric ids', async () => {
+        expect(tool.definition.description).toContain(PLAYER_METRIC_ID_NOTE);
+
+        // The documented mapping, applied to a real result, gives exactly
+        // the catalogue.
+        const result = await tool.execute({ playerId: 'p_1', season: SEASON });
+        const ids = [
+            ...Object.keys(result.totals).map((key) => `${key}.total`),
+            ...Object.keys(result.per90).map((key) => `${key}.per90`),
+            ...Object.keys(result.averages),
+            ...Object.keys(result.weightedAverages),
+            'appearances',
+            'starts',
+            'minutesPlayed',
+        ];
+
+        expect(ids.toSorted()).toEqual([...CANDIDATE_METRIC_IDS].toSorted());
+        expect(result.appearances).toMatchObject({
+            matches: expect.anything(),
+            starts: expect.anything(),
+            minutesPlayed: { total: expect.anything() },
+        });
     });
 
     it('dispatches to the player statistics service with the scope', async () => {

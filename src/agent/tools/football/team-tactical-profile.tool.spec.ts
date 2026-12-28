@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { TEAM_TACTICAL_METRICS } from '../../../football/tactics/team-tactical-metrics.js';
+import {
+    TEAM_TACTICAL_METRIC_IDS,
+    TEAM_TACTICAL_METRICS,
+} from '../../../football/tactics/team-tactical-metrics.js';
+import { TEAM_METRIC_ID_NOTE } from './football-tool-format.js';
 import {
     decodeTeamMetricsRow,
     type TeamMatchRow,
@@ -85,6 +89,23 @@ describe('TeamTacticalProfileTool', () => {
             }
             expect(tool.definition.description).toContain(`${category}:`);
         }
+    });
+
+    it('documents how result paths map to canonical metric ids', async () => {
+        expect(tool.definition.description).toContain(TEAM_METRIC_ID_NOTE);
+
+        const { metrics } = await tool.execute({
+            clubId: 'c_1',
+            season: SEASON,
+        });
+
+        expect(
+            Object.entries(metrics)
+                .flatMap(([category, group]) =>
+                    Object.keys(group).map((key) => `${category}.${key}`),
+                )
+                .toSorted(),
+        ).toEqual([...TEAM_TACTICAL_METRIC_IDS].toSorted());
     });
 
     it('dispatches to the tactical service', async () => {

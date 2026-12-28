@@ -118,6 +118,32 @@ export const PLAYER_METRIC_UNITS_NOTE =
     `${describeMetrics(metricsWithBasis('advanced_minutes_played'))}.`;
 
 /**
+ * How the layout of compactPlayerMetrics maps to the ids of the candidate
+ * metric catalogue. The result groups metrics by aggregate (per90.goals), but
+ * an id names the metric first (goals.per90). Shared by the tool description
+ * and the club analysis prompt.
+ */
+export const PLAYER_METRIC_ID_NOTE =
+    'Player metric ids are not result paths: the id puts the metric name ' +
+    'first. Result per90.goals has id goals.per90 and totals.goals has id ' +
+    'goals.total, likewise for every metric in per90 and totals. ' +
+    'averages.<name> and weightedAverages.<name>.value have the bare id ' +
+    '<name> (averageRating, passAccuracy). appearances.matches has id ' +
+    'appearances, appearances.starts has id starts, and ' +
+    'appearances.minutesPlayed.total has id minutesPlayed. Nothing else in ' +
+    'the result (such as weightTotal or coverage) has an id.';
+
+/** The same for the metrics of the team tactical profile. */
+export const TEAM_METRIC_ID_NOTE =
+    'Team metric ids are category.metric, without the leading "metrics" and ' +
+    'without the aggregate, which is the measure: result ' +
+    'metrics.passing.passes.perMatch is metric passing.passes with measure ' +
+    'per_match, its total is measure total, and ' +
+    'metrics.passing.passAccuracy.value is metric passing.passAccuracy with ' +
+    'measure value. Nothing else in a metric (weightTotal, numeratorTotal, ' +
+    'denominatorTotal, meanOfMatchValues) can be referenced.';
+
+/**
  * Player metric semantics, including the layout of compactPlayerMetrics
  * (totals, per90, averages, coverage), for the detailed statistics tool.
  */
@@ -133,7 +159,8 @@ export const PLAYER_METRIC_GLOSSARY =
     'never zero. A metric\'s coverage is coverage.byMinutesBasis[its basis] ' +
     'unless the metric is listed in coverage.exceptions: matchesWithData = ' +
     'appearances that reported it, matchesWithMinutes and minutesWithData = ' +
-    'the per-90-eligible subset and its minutes.';
+    'the per-90-eligible subset and its minutes. ' +
+    PLAYER_METRIC_ID_NOTE;
 
 // --- Player metrics ----------------------------------------------------------
 

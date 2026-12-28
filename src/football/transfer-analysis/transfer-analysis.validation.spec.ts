@@ -1313,7 +1313,7 @@ describe('parseTransferAnalysisResult', () => {
           ),
         ),
       ).toContain(
-        'tacticalAssessment.characteristics[0].evidence[0].metric must be a team metric id as category.metric (e.g. "passing.passAccuracy", "defending.ppda")',
+        'tacticalAssessment.characteristics[0].evidence[0].metric must be a team metric id as category.metric, not "passing.__proto__" (e.g. "passing.passAccuracy", "defending.ppda")',
       );
     });
 

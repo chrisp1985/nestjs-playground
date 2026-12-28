@@ -1,3 +1,7 @@
+import {
+  PLAYER_METRIC_ID_NOTE,
+  TEAM_METRIC_ID_NOTE,
+} from '../../../agent/tools/football/football-tool-format.js';
 import { FOOTBALL_TOOL_NAMES } from '../../../agent/tools/football/football-tool-names.js';
 import { UNSUPPORTED_POSITIONS } from '../scoring/suitability-profiles.js';
 import type { TransferAnalysisDraft } from '../transfer-analysis-draft.dto.js';
@@ -183,6 +187,10 @@ Output rules:
   club's squad players, with an id such as minutesPlayed, passAccuracy or
   interceptions.per90. At least one reference per item must have a reported
   (not null) value.
+- metric: a canonical metric id, never the path of the value in a tool result.
+  An unsupported id fails the analysis.
+  ${TEAM_METRIC_ID_NOTE}
+  ${PLAYER_METRIC_ID_NOTE}
 - Keep each text to one to three sentences, and each list to at most ten
   entries.
 `;

@@ -21,6 +21,7 @@ import {
   exactObject,
   list,
   POSITIONS_OR_UNKNOWN,
+  quoteRejected,
   teamMetricReference,
   text,
   textList,
@@ -373,7 +374,7 @@ function playerMetricId(
 
   if (!definition) {
     issues.push(
-      `${field} must be a supported metric id (e.g. "goals.per90", "passAccuracy", "minutesPlayed")`,
+      `${field} must be a supported metric id, not ${quoteRejected(value)} (e.g. "goals.per90", "passAccuracy", "minutesPlayed")`,
     );
     return null;
   }
