@@ -1,19 +1,13 @@
 import type { TransferCandidate } from '../../recruitment/transfer-candidate.dto.js';
-import type { TransferAnalysisDraft } from '../transfer-analysis-draft.dto.js';
 import type {
   ObservedClubReference,
   TransferAnalysisCriteria,
 } from '../transfer-analysis.dto.js';
-import {
-  collectClubEvidence,
-  proposedCandidates,
-  type AgentRunEvidence,
-  type AvailableClubEvidence,
-} from '../transfer-analysis.evidence.js';
+import type { AvailableClubEvidence } from '../transfer-analysis.evidence.js';
 
 /*
  * Which club, in which league, the competitive context is about. Pure: reads
- * only the run's verified evidence. Nothing is guessed: a club or league that
+ * only evidence already retrieved. Nothing is guessed: a club or league that
  * is not unambiguous stays unresolved.
  */
 
@@ -70,19 +64,15 @@ export function candidateClubScope({
 }
 
 /**
- * The distinct leagues whose standings the draft's candidates may need: a
- * superset of what the final recommendations use, so that the assembly can
- * run without querying. Empty when nothing can be recommended.
+ * The distinct leagues whose standings are needed to compare the recruiting
+ * club with every one of the candidates. Empty without candidates.
  */
 export function competitiveContextLeagueIds(
   criteria: TransferAnalysisCriteria,
-  draft: TransferAnalysisDraft,
-  run: AgentRunEvidence,
+  club: AvailableClubEvidence,
+  candidates: readonly Pick<TransferCandidate, 'mostRecentObservedClub'>[],
 ): string[] {
-  const club = collectClubEvidence(criteria, run);
-  const candidates = proposedCandidates(criteria, draft, run);
-
-  if (club.status !== 'available' || candidates.length === 0) {
+  if (candidates.length === 0) {
     return [];
   }
 

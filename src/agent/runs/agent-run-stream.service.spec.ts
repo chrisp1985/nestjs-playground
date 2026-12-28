@@ -197,7 +197,7 @@ describe('AgentRunStreamService', () => {
 
     it('reports a run queued again for retry, with its error message', async () => {
         const retry =
-            'Attempt 1 of 3 failed: The agent completed, but its draft failed validation: x. Retry pending.';
+            'Attempt 1 of 3 failed: The club analysis finished, but its draft failed validation: x. Retry pending.';
 
         findById
             .mockResolvedValueOnce(createRun('processing'))

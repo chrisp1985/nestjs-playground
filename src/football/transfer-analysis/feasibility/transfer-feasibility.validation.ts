@@ -202,12 +202,14 @@ function policyAssessment(
     policyFlag,
   );
 
-  if (record.appliedToSelection !== false) {
-    issues.push(`${field}.appliedToSelection must be false`);
+  const { appliedToSelection } = record;
+
+  if (typeof appliedToSelection !== 'boolean') {
+    issues.push(`${field}.appliedToSelection must be a boolean`);
     return null;
   }
 
-  return status && flags ? { status, appliedToSelection: false, flags } : null;
+  return status && flags ? { status, appliedToSelection, flags } : null;
 }
 
 const policyFlag: Reader<PolicyFlag> = (value, field, issues) => {
@@ -509,6 +511,8 @@ export interface FeasibilitySubject {
   playerId: string;
   observedClub: RecommendationObservedClub;
   competitiveContext: RecommendationCompetitiveContext | undefined;
+  /** Whether the recommendation was ranked by the ranking policy. */
+  ranked: boolean;
 }
 
 /** Every finding must be the one the rules give for the quoted evidence. */
@@ -555,6 +559,12 @@ export function checkFeasibility(
   };
 
   checkSubjects(assessment, subject, field, issues);
+
+  expect(
+    policy.appliedToSelection,
+    subject.ranked && subject.policy !== undefined,
+    'policy.appliedToSelection',
+  );
 
   // Fee
   expectUses(

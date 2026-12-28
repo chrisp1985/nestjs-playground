@@ -1,5 +1,15 @@
 import type { AgentTokenUsage } from './agent-run.type.js';
 
+/**
+ * Phases of a workflow that is more than one agent run (the transfer
+ * analysis). Such a workflow emits one `agent_started` per attempt, and
+ * `agent_completed` only once its result is final.
+ */
+export type AgentWorkflowPhase =
+    | 'club_analysis'
+    | 'candidate_selection'
+    | 'explanation';
+
 export type AgentEvent = {
     timestamp: string;
 } & (
@@ -41,6 +51,17 @@ export type AgentEvent = {
         error: string;
     }
     | {
+        type: 'phase_started';
+        phase: AgentWorkflowPhase;
+    }
+    | {
+        type: 'phase_completed';
+        phase: AgentWorkflowPhase;
+        durationMs: number;
+        /** What the phase did, in brief; user-facing. */
+        detail: string;
+    }
+    | {
         type: 'agent_completed';
         durationMs: number;
     }
@@ -51,10 +72,9 @@ export type AgentEvent = {
     | {
         /**
          * Appended by the durable run worker, not the orchestration: the
-         * attempt failed, either in the agent (after `agent_failed`) or in
-         * the workflow's own validation of a completed agent run (after
-         * `agent_completed`). `agent_completed` alone therefore does not
-         * mean that the run succeeded.
+         * attempt failed, normally after `agent_failed`. Runs recorded
+         * before the transfer analysis had phases may have it after
+         * `agent_completed`, when their output failed validation.
          */
         type: 'attempt_failed';
         /** The delivery's receive count, from 1. */

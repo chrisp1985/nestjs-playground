@@ -27,6 +27,14 @@ export const envValidationSchema = Joi.object({
   // Anthropic automatic prompt caching (5-minute lifetime) for the transfer
   // analysis agent's LLM calls.
   TRANSFER_ANALYSIS_PROMPT_CACHING: Joi.boolean().default(true),
+  // Players pooled for each recruitment role; 50 is the search's own limit.
+  TRANSFER_ANALYSIS_POOL_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .max(50)
+    .default(50),
+  // Whether an LLM explains the final list; otherwise the application does.
+  TRANSFER_ANALYSIS_NARRATIVE: Joi.boolean().default(true),
   // JSON file of sourced recruitment evidence (fee estimates, rivalries and
   // so on). Without it, feasibility evidence is reported as unknown.
   RECRUITMENT_EVIDENCE_FILE: Joi.string().allow('').optional(),

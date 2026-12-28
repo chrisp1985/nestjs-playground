@@ -1,5 +1,4 @@
 import {
-  candidateObservations,
   footballEvidence,
   type FootballToolEvidence,
 } from '../../agent/tools/football/football-tool-evidence.js';
@@ -9,20 +8,12 @@ import type {
   AgentToolExecution,
   AgentToolFailure,
 } from '../../agent/types/agent-run.type.js';
-import type {
-  TransferCandidate,
-  TransferCandidateSearchResult,
-} from '../recruitment/transfer-candidate.dto.js';
 import type { SquadAnalysis } from '../squad/squad-analysis.dto.js';
 import type { PlayerStatistics } from '../statistics/player-statistics.dto.js';
 import type { TeamTacticalProfile } from '../tactics/team-tactical.dto.js';
 import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
 import { readPerformanceStatistic } from './performance-statistics.js';
-import type {
-  DraftCandidate,
-  EvidenceReference,
-  TransferAnalysisDraft,
-} from './transfer-analysis-draft.dto.js';
+import type { EvidenceReference } from './transfer-analysis-draft.dto.js';
 import type {
   AnalysisEvidence,
   PlayerMetricEvidence,
@@ -322,226 +313,6 @@ function isReported(
   }
 }
 
-// --- Candidates --------------------------------------------------------------
-
-/** Every candidate search of the run, whatever its scope. */
-export function allSearches(
-  run: AgentRunEvidence,
-): TransferCandidateSearchResult[] {
-  return evidenceOf(run, TOOLS.transferCandidateSearch);
-}
-
-/** The run's candidate searches whose scope is exactly the request's. */
-export function qualifyingSearches(
-  criteria: TransferAnalysisCriteria,
-  run: AgentRunEvidence,
-): TransferCandidateSearchResult[] {
-  return allSearches(run).filter((search) =>
-    isQualifyingSearch(search, criteria),
-  );
-}
-
-/**
- * What the qualifying searches returned about the players the draft proposes:
- * a superset of the final recommendations, for reading supplementary evidence
- * before the assembly.
- */
-export function proposedCandidates(
-  criteria: TransferAnalysisCriteria,
-  draft: Pick<TransferAnalysisDraft, 'candidates'>,
-  run: AgentRunEvidence,
-): TransferCandidate[] {
-  const proposed = new Set(draft.candidates.map((item) => item.playerId));
-
-  return qualifyingSearches(criteria, run)
-    .flatMap((search) => search.candidates)
-    .filter((candidate) => proposed.has(candidate.playerId));
-}
-
-/**
- * The same season, the same set of leagues (null, meaning every league, only
- * equals null) and the recruiting club excluded. Position, minutes and metric
- * filters may differ: they select players but do not change what a player's
- * statistics cover.
- */
-export function isQualifyingSearch(
-  { criteria: applied }: TransferCandidateSearchResult,
-  criteria: TransferAnalysisCriteria,
-): boolean {
-  return (
-    applied.season === criteria.season &&
-    applied.excludeClubId === criteria.clubId &&
-    sameLeagues(applied.leagueIds, criteria.recruitmentLeagueIds)
-  );
-}
-
-function sameLeagues(
-  a: readonly string[] | null,
-  b: readonly string[] | null,
-): boolean {
-  if (a === null || b === null) {
-    return a === b;
-  }
-
-  const left = new Set(a);
-  const right = new Set(b);
-
-  return left.size === right.size && [...left].every((id) => right.has(id));
-}
-
-/**
- * Why a proposed candidate is not recommended.
- *
- * - evidence: the football evidence does not support them.
- * - proposal: the proposal broke a rule the agent was given, which says
- *   nothing about the football evidence.
- */
-export interface CandidateExclusion {
-  kind: 'evidence' | 'proposal';
-  playerId: string;
-  name: string;
-  reason: string;
-}
-
-export type CandidateVerification =
-  | { status: 'verified'; candidate: TransferCandidate }
-  | { status: 'excluded'; exclusion: CandidateExclusion }
-  /** No search of the run returned this player id. */
-  | { status: 'invented' };
-
-/**
- * Finds and checks the observation of a proposed candidate.
- *
- * Selection rule: only qualifying searches count. They all aggregate the same
- * season and leagues, so their observations of a player must agree, and the
- * latest is used. If they do not agree, the data changed during the run and
- * the candidate is excluded, rather than one version being preferred.
- * Statistics are never combined, and scores play no part.
- */
-export function verifyCandidate(
-  proposal: DraftCandidate,
-  criteria: TransferAnalysisCriteria,
-  club: AvailableClubEvidence,
-  run: AgentRunEvidence,
-): CandidateVerification {
-  const { playerId, role } = proposal;
-  const observations = candidateObservations(run.successfulTools, playerId);
-
-  if (observations.length === 0) {
-    return { status: 'invented' };
-  }
-
-  const exclude = (
-    kind: CandidateExclusion['kind'],
-    reason: string,
-  ): CandidateVerification => ({
-    status: 'excluded',
-    exclusion: {
-      kind,
-      playerId,
-      name: observations[0].candidate.name,
-      reason,
-    },
-  });
-  const qualifying = observations
-    .filter(({ search }) => isQualifyingSearch(search, criteria))
-    .map((item) => item.candidate);
-  const candidate = qualifying.at(-1);
-
-  if (!candidate) {
-    return exclude(
-      'proposal',
-      'not found by a search with the requested season, recruitment leagues and club exclusion',
-    );
-  }
-
-  if (
-    club.squad.observedSquad.some((item) => item.playerId === playerId) ||
-    candidate.mostRecentObservedClub.clubs.some(
-      (item) => item.clubId === criteria.clubId,
-    )
-  ) {
-    return exclude('proposal', "observed in the recruiting club's own squad");
-  }
-
-  if (!allSame(qualifying.map(comparableObservation))) {
-    return exclude(
-      'evidence',
-      'searches of the same scope returned conflicting evidence',
-    );
-  }
-
-  const { primary, secondary } = candidate.positions;
-
-  if (
-    ![primary, ...secondary].some(
-      (item) => item?.position === role.position && item.starts > 0,
-    )
-  ) {
-    return exclude('evidence', `no observed start as ${role.position}`);
-  }
-
-  if (namesAnotherCandidate(proposal, candidate, run)) {
-    return exclude('proposal', 'the explanation names a different candidate');
-  }
-
-  return { status: 'verified', candidate };
-}
-
-/** What must agree: everything but the search's own ordering and filters. */
-function comparableObservation(candidate: TransferCandidate): unknown {
-  const { rank: _rank, sortValue: _sortValue, ...evidence } = candidate;
-  const { matchedRequestedPositions: _matched, ...positions } =
-    candidate.positions;
-
-  return { ...evidence, positions };
-}
-
-/**
- * A guard against texts attached to the wrong player, and against naming
- * someone who may not be in the report. Full names only: single-word names
- * are too easily ordinary words or parts of other names.
- */
-function namesAnotherCandidate(
-  proposal: DraftCandidate,
-  candidate: TransferCandidate,
-  run: AgentRunEvidence,
-): boolean {
-  const texts = [
-    proposal.role.description,
-    proposal.explanation,
-    ...proposal.strengths,
-    ...proposal.risks,
-    ...proposal.uncertainties,
-  ]
-    .join('\n')
-    .toLowerCase()
-    .replaceAll(candidate.name.toLowerCase(), ' ');
-
-  return allSearches(run)
-    .flatMap((search) => search.candidates)
-    .some(
-      (other) =>
-        other.playerId !== candidate.playerId &&
-        other.name !== candidate.name &&
-        mentionsName(texts, other.name),
-    );
-}
-
-/** Whether the text contains a name of at least two words, as whole words. */
-export function mentionsName(text: string, name: string): boolean {
-  if (!/\S\s+\S/.test(name)) {
-    return false;
-  }
-
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-  return new RegExp(
-    `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`,
-    'iu',
-  ).test(text);
-}
-
 // --- Shared ------------------------------------------------------------------
 
 /**
@@ -568,7 +339,7 @@ function evidenceOf<Name extends keyof FootballToolEvidence>(
 }
 
 /** The latest of several results of one query, which must all agree. */
-function agreed<T>(items: readonly T[], description: string): T | null {
+export function agreed<T>(items: readonly T[], description: string): T | null {
   if (!allSame(items)) {
     throw new TransferAnalysisFailedError('inconsistent_evidence', [
       `${description} changed during the analysis`,
@@ -589,4 +360,18 @@ function allSame(items: readonly unknown[]): boolean {
     );
 
   return new Set(items.map(serialise)).size <= 1;
+}
+
+/** Whether the text contains a name of at least two words, as whole words. */
+export function mentionsName(text: string, name: string): boolean {
+  if (!/\S\s+\S/.test(name)) {
+    return false;
+  }
+
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`,
+    'iu',
+  ).test(text);
 }

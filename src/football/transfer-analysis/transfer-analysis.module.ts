@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AgentModule } from '../../agent/agent.module.js';
+import { FootballAnalyticsModule } from '../football-analytics.module.js';
 import { FootballCompetitiveContextModule } from '../league-results/football-competitive-context.module.js';
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
@@ -9,10 +10,19 @@ import {
   DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
   TRANSFER_FEASIBILITY_THRESHOLDS,
 } from './feasibility/transfer-feasibility.thresholds.js';
+import {
+  RecommendationNarrativeService,
+  TRANSFER_ANALYSIS_NARRATIVE,
+} from './narrative/recommendation-narrative.service.js';
 import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
+import {
+  DEFAULT_RECRUITMENT_POOL_LIMIT,
+  RECRUITMENT_POOL_LIMIT,
+  RecruitmentPoolService,
+} from './selection/recruitment-pool.service.js';
 import {
   DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
   TRANSFER_ANALYSIS_EXECUTION_LIMITS,
@@ -28,13 +38,18 @@ import {
  * dependencies run one way:
  *
  *   TransferAnalysisModule -> AgentModule -> FootballAnalyticsModule
+ *                          -> FootballAnalyticsModule
  *                          -> FootballCompetitiveContextModule
  *
  * FootballModule (PitchAPI client and ingestion, which can write) is not
  * imported anywhere on those paths.
  */
 @Module({
-  imports: [AgentModule, FootballCompetitiveContextModule],
+  imports: [
+    AgentModule,
+    FootballAnalyticsModule,
+    FootballCompetitiveContextModule,
+  ],
   providers: [
     TransferAnalysisService,
     SuitabilityScoringService,
@@ -42,6 +57,23 @@ import {
     CompetitiveContextAssessmentService,
     RecruitmentEvidenceService,
     TransferFeasibilityService,
+    RecruitmentPoolService,
+    RecommendationNarrativeService,
+    {
+      provide: RECRUITMENT_POOL_LIMIT,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): number =>
+        Number(
+          config.get<unknown>('TRANSFER_ANALYSIS_POOL_LIMIT') ??
+            DEFAULT_RECRUITMENT_POOL_LIMIT,
+        ),
+    },
+    {
+      provide: TRANSFER_ANALYSIS_NARRATIVE,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): boolean =>
+        enabledUnlessFalse(config.get<unknown>('TRANSFER_ANALYSIS_NARRATIVE')),
+    },
     {
       provide: RecruitmentEvidenceSource,
       inject: [ConfigService],

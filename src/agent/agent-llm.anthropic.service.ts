@@ -23,11 +23,15 @@ export class AnthropicAgentLlmService extends AgentLlmService {
                 max_tokens: request.maxOutputTokens,
                 system: request.systemPrompt,
                 messages: request.messages,
-                tools: request.tools,
-                tool_choice: {
-                    type: 'auto',
-                    disable_parallel_tool_use: true,
-                },
+                // Without tools both are left out: a tool choice only makes
+                // sense alongside tools.
+                ...(request.tools.length > 0 && {
+                    tools: request.tools,
+                    tool_choice: {
+                        type: 'auto' as const,
+                        disable_parallel_tool_use: true,
+                    },
+                }),
                 // Automatic caching: a top-level marker the API applies to
                 // the last cacheable block. Absent unless the run asks.
                 ...(request.promptCaching !== undefined && {

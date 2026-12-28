@@ -365,6 +365,34 @@ describe('validateTransferAnalysisRequest', () => {
       });
     });
 
+    it('stores strict enforcement only, as advisory is the default', () => {
+      const cap = { maxFeePerPlayerGbp: 5 };
+      const strict = policyOf({ ...cap, budgetEnforcement: 'strict' });
+
+      expect(strict).toEqual({
+        ...cap,
+        excludedSellingClubIds: [],
+        budgetEnforcement: 'strict',
+      });
+      expect(policyOf(strict)).toEqual(strict);
+
+      for (const budgetEnforcement of [undefined, 'advisory']) {
+        expect(policyOf({ ...cap, budgetEnforcement })).toStrictEqual(
+          policyOf(cap),
+        );
+      }
+    });
+
+    it.each([
+      [{ maxFeePerPlayerGbp: 5, budgetEnforcement: 'hard' }],
+      [{ budgetEnforcement: 'strict' }],
+      [{ excludedSellingClubIds: ['club-a'], budgetEnforcement: 'strict' }],
+    ])('rejects the enforcement of %j', (recruitmentPolicy) => {
+      expect(
+        requestIssuesOf({ ...criteria, recruitmentPolicy }).join('; '),
+      ).toMatch(/budgetEnforcement/);
+    });
+
     it.each([
       undefined,
       null,
@@ -588,7 +616,7 @@ describe('parseTransferAnalysisResult', () => {
       maxFeePerPlayerGbp: 20_000_000,
       excludedSellingClubIds: ['club-a'],
     };
-    const assessment = new TransferFeasibilityService(
+    const current = new TransferFeasibilityService(
       DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
     ).assess({
       policy,
@@ -611,6 +639,11 @@ describe('parseTransferAnalysisResult', () => {
         ],
       }),
     });
+    // As results of before the recruitment ranking were stored.
+    const assessment = {
+      ...current,
+      policy: { ...current.policy, appliedToSelection: false },
+    };
     const FEASIBILITY = ['recommendations', 0, 'feasibility'];
     const assessed = (path: (string | number)[] = [], value?: unknown) => {
       const result = withValue(FEASIBILITY, structuredClone(assessment));

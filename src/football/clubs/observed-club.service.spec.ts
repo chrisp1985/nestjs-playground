@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DataSource } from 'typeorm';
 import { FootballClubController } from './football-club.controller.js';
 import {
+  KNOWN_CLUB_IDS_SQL,
   OBSERVED_CLUBS_SQL,
   ObservedClubRepository,
 } from './observed-club.repository.js';
@@ -34,6 +35,20 @@ describe('Observed clubs', () => {
       "l_1'; DROP TABLE x; --",
       '2026/2027',
     ]);
+  });
+
+  it('names the ids that are no known club', async () => {
+    query.mockResolvedValue([{ clubId: 'c_1' }]);
+
+    await expect(service.unknownIds(['c_1', 'c_9', "x'; --"])).resolves.toEqual(
+      ['c_9', "x'; --"],
+    );
+    expect(query.mock.calls[0][0]).toBe(KNOWN_CLUB_IDS_SQL);
+  });
+
+  it('asks the database about no ids at all', async () => {
+    await expect(service.unknownIds([])).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('selects home and away clubs of the league and season only', () => {

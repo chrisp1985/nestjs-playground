@@ -214,7 +214,7 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
       const nodes = [...walk(SCHEMA)].map(([, schema]) => schema);
 
       // Limits: 16 union-typed parameters, 24 optional parameters.
-      expect(nodes.filter((schema) => 'anyOf' in schema)).toHaveLength(2);
+      expect(nodes.filter((schema) => 'anyOf' in schema)).toHaveLength(1);
       expect(nodes.filter((schema) => Array.isArray(schema.type))).toEqual([]);
     });
 
@@ -226,11 +226,8 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
   describe('contract', () => {
     it('lists exactly the draft fields', () => {
       expect(SCHEMA.required).toEqual([
-        'executiveSummary',
         'tacticalAssessment',
         'squadNeeds',
-        'candidates',
-        'shortfallReason',
         'missingEvidence',
       ]);
     });
@@ -259,11 +256,6 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
     it('restricts positions, priorities and statuses to their enums', () => {
       expect(
         objectAt('#/properties/squadNeeds/items/properties/position').enum,
-      ).toEqual([...OBSERVED_POSITIONS]);
-      expect(
-        objectAt(
-          '#/properties/candidates/items/properties/role/properties/position',
-        ).enum,
       ).toEqual([...OBSERVED_POSITIONS]);
       expect(
         objectAt('#/properties/squadNeeds/items/properties/priority').enum,
@@ -330,40 +322,22 @@ describe('TRANSFER_ANALYSIS_DRAFT_SCHEMA', () => {
   describe('runtime validation stays authoritative', () => {
     it('still rejects a schema-conforming draft that breaks business rules', () => {
       const draft = exampleDraft();
-      const [template] = draft.candidates;
 
-      // Nine candidates for four recommendations: allowed by the schema,
-      // which cannot express the limit of eight.
-      draft.candidates = Array.from({ length: 9 }, (_, index) => ({
-        ...template,
-        playerId: `p_${index}`,
-      }));
-
+      // Allowed by the schema, which knows nothing of the request.
       expect(conformance(draft, SCHEMA)).toEqual([]);
       expect(() =>
-        parseTransferAnalysisDraft(draft, {
-          recommendationCount: 4,
-          positions: ['centre_back', 'striker'],
-        }),
-      ).toThrow(
-        new InvalidTransferAnalysisDraftError([
-          'candidates must contain from 0 to 8 entries',
-        ]),
-      );
+        parseTransferAnalysisDraft(draft, { positions: ['goalkeeper'] }),
+      ).toThrow(/outside the requested positions/);
     });
 
-    it('still rejects metric ids and duplicates the schema leaves open', () => {
+    it('still rejects duplicates the schema leaves open', () => {
       const draft = exampleDraft();
 
-      draft.candidates[0].relevantMetrics = ['madeUp.metric'];
-      draft.candidates.push({ ...draft.candidates[0] });
+      draft.squadNeeds.push({ ...draft.squadNeeds[0] });
 
       expect(conformance(draft, SCHEMA)).toEqual([]);
       expect(() =>
-        parseTransferAnalysisDraft(draft, {
-          recommendationCount: 2,
-          positions: null,
-        }),
+        parseTransferAnalysisDraft(draft, { positions: null }),
       ).toThrow(InvalidTransferAnalysisDraftError);
     });
   });

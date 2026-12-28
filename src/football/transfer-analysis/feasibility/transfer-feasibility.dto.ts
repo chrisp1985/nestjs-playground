@@ -12,8 +12,9 @@ import type { TransferFeasibilityThresholds } from './transfer-feasibility.thres
  * requested recruitment policy checked against the evidence, and separate
  * signals that each explain themselves.
  *
- * Calculated by the application from sourced records, after the
- * recommendations were selected and ranked; the LLM contributes nothing.
+ * Calculated by the application from sourced records, for every player who
+ * could be recommended; the LLM contributes nothing. What selection makes of
+ * it is decided by selection/recruitment-ranking.policy.ts.
  *
  * There is deliberately no overall probability, score or verdict: the
  * signals are of different kinds, and nothing here calibrates a weighting.
@@ -237,8 +238,11 @@ export type PolicyStatus = (typeof POLICY_STATUSES)[number];
 
 export interface PolicyAssessment {
   status: PolicyStatus;
-  /** The policy has no influence yet on which players are recommended. */
-  appliedToSelection: false;
+  /**
+   * Whether the policy influenced which players are recommended, and in what
+   * order. False without a policy, and in results stored before it did.
+   */
+  appliedToSelection: boolean;
   flags: PolicyFlag[];
 }
 

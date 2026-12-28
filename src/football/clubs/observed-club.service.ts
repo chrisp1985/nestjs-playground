@@ -33,6 +33,17 @@ export class ObservedClubService {
 
     return this.repository.findByLeagueAndSeason(query.leagueId, query.season);
   }
+
+  /** The ids that are not in the local club catalogue, in the given order. */
+  async unknownIds(clubIds: readonly string[]): Promise<string[]> {
+    if (clubIds.length === 0) {
+      return [];
+    }
+
+    const known = new Set(await this.repository.findKnownIds(clubIds));
+
+    return clubIds.filter((clubId) => !known.has(clubId));
+  }
 }
 
 export function validateObservedClubQuery(input: {

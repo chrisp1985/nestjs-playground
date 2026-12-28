@@ -1,17 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { TRANSFER_ASSESSMENT_TOOLS } from '../../../agent/agent-tool-sets.js';
-import { TransferCandidateSearchTool } from '../../../agent/tools/football/transfer-candidate-search.tool.js';
+import { CLUB_ANALYSIS_TOOLS } from '../../../agent/agent-tool-sets.js';
 import {
   CANDIDATE_METRIC_IDS,
   findCandidateMetric,
 } from '../../recruitment/candidate-metrics.js';
-import type { TransferCandidateService } from '../../recruitment/transfer-candidate.service.js';
 import { UNSUPPORTED_POSITIONS } from '../scoring/suitability-profiles.js';
-import {
-  DRAFT_CANDIDATE_LIMITS,
-  draftCandidateLimit,
-  type TransferAnalysisDraft,
-} from '../transfer-analysis-draft.dto.js';
+import type { TransferAnalysisDraft } from '../transfer-analysis-draft.dto.js';
 import type { TransferAnalysisCriteria } from '../transfer-analysis.dto.js';
 import { parseTransferAnalysisDraft } from '../transfer-analysis-draft.validation.js';
 import {
@@ -48,7 +42,7 @@ function insufficientEvidenceShape(): TransferAnalysisDraft {
   return exampleDrafts()[1];
 }
 
-const ANY_CRITERIA = { recommendationCount: 1, positions: null };
+const ANY_CRITERIA = { positions: null };
 
 function keysOf(value: unknown): string[] {
   if (typeof value !== 'object' || value === null) {
@@ -62,65 +56,45 @@ function keysOf(value: unknown): string[] {
 }
 
 describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
-  it('names every tool of the workflow', () => {
-    for (const tool of TRANSFER_ASSESSMENT_TOOLS) {
+  const TEXT = PROMPT.replace(/\s+/g, ' ');
+
+  it('names every tool of the club analysis, and not the candidate search', () => {
+    for (const tool of CLUB_ANALYSIS_TOOLS) {
       expect(PROMPT).toContain(tool);
     }
+
+    expect(PROMPT).not.toContain('search_transfer_candidates');
   });
 
-  it('explains every request criterion', () => {
+  it('gives the LLM no part in choosing players', () => {
+    expect(TEXT).toContain(
+      'Finding, scoring and ranking transfer candidates is not your task',
+    );
+    expect(TEXT).toContain('Never suggest a player to sign, in any field.');
+    expect(keysOf(exampleDrafts())).not.toContain('candidates');
+  });
+
+  it('explains every criterion it is sent', () => {
     const criteria = validateTransferAnalysisRequest({
       clubId: 'club-1',
       season: '2026/2027',
       recommendationCount: 3,
     });
+    const sent = JSON.parse(
+      transferAnalysisUserPrompt(criteria, 1).split('\n\n')[0].slice(10),
+    );
 
-    for (const field of Object.keys(criteria)) {
+    for (const field of Object.keys(sent)) {
       expect(PROMPT).toContain(`\n- ${field}: `);
     }
   });
 
-  it('refers to candidate search arguments that exist', () => {
-    const { definition } = new TransferCandidateSearchTool(
-      {} as TransferCandidateService,
-    );
-
-    for (const argument of ['leagueIds', 'excludeClubId']) {
-      expect(PROMPT).toContain(argument);
-      expect(definition.input_schema.properties).toHaveProperty(argument);
-    }
-  });
-
-  it('rules out candidates in positions that cannot be scored', () => {
+  it('says which positions cannot be scored', () => {
     for (const position of Object.keys(UNSUPPORTED_POSITIONS)) {
-      expect(PROMPT).toContain(`Propose no ${position} candidate.`);
+      expect(TEXT).toContain(
+        `- ${position}: report a need you find, but no candidate can be scored`,
+      );
     }
-  });
-
-  it('states the draft candidate limits', () => {
-    const { perRequestedRecommendation, maxCandidates } =
-      DRAFT_CANDIDATE_LIMITS;
-
-    expect(PROMPT.replace(/\s+/g, ' ')).toContain(
-      `at most ${perRequestedRecommendation} times as many candidates, and never more than ${maxCandidates}.`,
-    );
-  });
-
-  it('states that the candidate limit is global, not per position', () => {
-    const text = PROMPT.replace(/\s+/g, ' ');
-
-    expect(text).toContain(
-      'recommendationCount: how many final recommendations are wanted, in total across all requested positions.',
-    );
-    expect(text).toContain(
-      'The user message states the maximum candidate count. It is one global limit on the whole candidates list: all requested positions combined, reserves included. It is not a limit per position.',
-    );
-  });
-
-  it('asks for the candidate count to be checked before returning', () => {
-    expect(PROMPT.replace(/\s+/g, ' ')).toContain(
-      'Before you return your final draft, count every entry in candidates',
-    );
   });
 
   it('shows exactly two example drafts', () => {
@@ -153,7 +127,7 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
 
     expect(text).toContain('When match coverage is very limited');
     expect(text).toContain(
-      'leave characteristics, limitations, squadNeeds and candidates all empty',
+      'leave characteristics, limitations and squadNeeds all empty',
     );
   });
 
@@ -251,18 +225,6 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
         }
       }
     });
-
-    it('proposes a candidate only for an identified need', () => {
-      const { candidates, squadNeeds } = outputShape();
-      const needs = squadNeeds.map((need) => need.position);
-
-      for (const candidate of candidates) {
-        expect(needs).toContain(candidate.role.position);
-        expect(
-          candidate.relevantMetrics.every((id) => findCandidateMetric(id)),
-        ).toBe(true);
-      }
-    });
   });
 
   describe('insufficient-evidence example', () => {
@@ -275,112 +237,39 @@ describe('TRANSFER_ANALYSIS_SYSTEM_PROMPT', () => {
         limitations: [],
       });
       expect(draft.squadNeeds).toEqual([]);
-      expect(draft.candidates).toEqual([]);
     });
 
-    it('explains the shortfall and lists the missing evidence', () => {
-      const draft = insufficientEvidenceShape();
-
-      expect(typeof draft.shortfallReason).toBe('string');
-      expect(draft.missingEvidence.length).toBeGreaterThan(0);
-    });
-
-    it('is accepted for any requested recommendation count', () => {
-      for (const recommendationCount of [1, 3, 10]) {
-        expect(() =>
-          parseTransferAnalysisDraft(insufficientEvidenceShape(), {
-            recommendationCount,
-            positions: ['centre_back'],
-          }),
-        ).not.toThrow();
-      }
+    it('lists the missing evidence', () => {
+      expect(insufficientEvidenceShape().missingEvidence).not.toEqual([]);
     });
   });
 });
 
 describe('transferAnalysisUserPrompt', () => {
-  const BASE: TransferAnalysisCriteria = {
-    clubId: 'club-1',
-    season: '2026/2027',
-    leagueId: null,
-    recruitmentLeagueIds: null,
-    recommendationCount: 4,
-    positions: null,
-  };
+  it('carries the club criteria as JSON and the tool call budget', () => {
+    const criteria: TransferAnalysisCriteria = {
+      clubId: 'club-1',
+      season: '2026/2027',
+      leagueId: null,
+      recruitmentLeagueIds: ['league-secret'],
+      recommendationCount: 4,
+      positions: ['striker'],
+      recruitmentPolicy: {
+        maxFeePerPlayerGbp: 777,
+        excludedSellingClubIds: ['club-secret'],
+        budgetEnforcement: 'strict',
+      },
+    };
+    const prompt = transferAnalysisUserPrompt(criteria, 15);
 
-  function maximumLine(prompt: string): string {
-    const line = prompt
-      .split('\n')
-      .find((item) => item.startsWith('Maximum candidates: '));
-
-    expect(line).toBeDefined();
-    return line!;
-  }
-
-  it('carries the criteria as JSON and the tool call budget', () => {
-    const criteria = { ...BASE, positions: ['striker' as const] };
-    const prompt = transferAnalysisUserPrompt(criteria, 23);
-
-    expect(JSON.parse(prompt.split('\n\n')[0].slice(10))).toEqual(criteria);
-    expect(prompt.split('\n').at(-1)).toBe('Tool call budget: 23');
-    expect(prompt).not.toMatch(/undefined|NaN|\[object Object\]/);
+    expect(JSON.parse(prompt.split('\n\n')[0].slice(10))).toEqual({
+      clubId: 'club-1',
+      season: '2026/2027',
+      leagueId: null,
+      positions: ['striker'],
+    });
+    expect(prompt.split('\n').at(-1)).toBe('Tool call budget: 15');
+    // What concerns candidates only must not colour the club analysis.
+    expect(prompt).not.toMatch(/secret|777|strict|recommendationCount/);
   });
-
-  it('states the limit for a single requested position', () => {
-    const line = maximumLine(
-      transferAnalysisUserPrompt(
-        { ...BASE, recommendationCount: 3, positions: ['centre_back'] },
-        10,
-      ),
-    );
-
-    expect(line).toBe(
-      'Maximum candidates: 6 in total, across the requested position, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
-    );
-  });
-
-  it('states one combined limit for several requested positions', () => {
-    // The reported failure: 4 recommendations across two positions.
-    const line = maximumLine(
-      transferAnalysisUserPrompt(
-        { ...BASE, positions: ['centre_back', 'striker'] },
-        10,
-      ),
-    );
-
-    expect(draftCandidateLimit(4)).toBe(8);
-    expect(line).toBe(
-      'Maximum candidates: 8 in total, across all 2 requested positions combined, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
-    );
-  });
-
-  it('states the limit for unrestricted positions', () => {
-    const line = maximumLine(transferAnalysisUserPrompt(BASE, 10));
-
-    expect(line).toBe(
-      'Maximum candidates: 8 in total, across all positions combined, reserves included. This is not a per-position limit. Count the candidates list before returning it.',
-    );
-  });
-
-  it.each([1, 3, 10, 15])(
-    'uses draftCandidateLimit for %i recommendations',
-    (recommendationCount) => {
-      const line = maximumLine(
-        transferAnalysisUserPrompt(
-          {
-            ...BASE,
-            recommendationCount,
-            positions: ['centre_back', 'striker'],
-          },
-          10,
-        ),
-      );
-
-      expect(line).toMatch(
-        new RegExp(
-          `^Maximum candidates: ${draftCandidateLimit(recommendationCount)} in total,`,
-        ),
-      );
-    },
-  );
 });

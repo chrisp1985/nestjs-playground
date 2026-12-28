@@ -47,6 +47,19 @@ describe('AnthropicAgentLlmService', () => {
         vi.resetAllMocks();
     });
 
+    it('sends neither tools nor a tool choice when there are no tools', async () => {
+        create.mockResolvedValue({
+            content: [{ type: 'text', text: '{}' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+        });
+
+        await service.complete({ ...request, tools: [] });
+
+        expect(create.mock.calls[0][0]).not.toHaveProperty('tools');
+        expect(create.mock.calls[0][0]).not.toHaveProperty('tool_choice');
+    });
+
     it('sends the configured request to Anthropic', async () => {
         const response = {
             content: [

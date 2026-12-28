@@ -55,6 +55,24 @@ describe('recruitment evidence file', () => {
   });
 });
 
+describe('recruitment pool limit and narrative', () => {
+  const validate = (env: Record<string, unknown>) =>
+    envValidationSchema.validate({ ...REQUIRED_ENV, ...env });
+
+  it('pools up to 50 players and explains with the LLM by default', () => {
+    expect(validate({}).value).toMatchObject({
+      TRANSFER_ANALYSIS_POOL_LIMIT: 50,
+      TRANSFER_ANALYSIS_NARRATIVE: true,
+    });
+  });
+
+  it.each(['0', '51', '2.5', 'many'])('rejects a pool limit of %s', (limit) => {
+    expect(
+      validate({ TRANSFER_ANALYSIS_POOL_LIMIT: limit }).error?.message,
+    ).toContain('TRANSFER_ANALYSIS_POOL_LIMIT');
+  });
+});
+
 describe('transfer analysis switches', () => {
   it.each([
     [undefined, true],

@@ -4,15 +4,12 @@ import {
   requiredId,
 } from '../recruitment/transfer-candidate.validation.js';
 import { OBSERVED_POSITIONS } from '../squad/position-mapping.js';
-import {
-  DRAFT_CANDIDATE_LIMITS,
-  draftCandidateLimit,
-  type DraftCandidate,
-  type DraftObservation,
-  type DraftSquadNeed,
-  type DraftTacticalAssessment,
-  type EvidenceReference,
-  type TransferAnalysisDraft,
+import type {
+  DraftObservation,
+  DraftSquadNeed,
+  DraftTacticalAssessment,
+  EvidenceReference,
+  TransferAnalysisDraft,
 } from './transfer-analysis-draft.dto.js';
 import {
   ASSESSMENT_STATUSES,
@@ -24,7 +21,6 @@ import {
   exactObject,
   list,
   POSITIONS_OR_UNKNOWN,
-  recruitmentRole,
   teamMetricReference,
   text,
   textList,
@@ -36,24 +32,20 @@ import {
  * Runtime validation of the draft an LLM returned for a request. As for the
  * final result, every field is type-checked and bounded, unknown fields are
  * rejected at every level, and the problems found are reported together.
- * Unknown fields include everything the application supplies (scores,
- * weights, ranks, confidence, statistics, evidence values): a draft carrying
- * any of them is rejected, not stripped.
+ * Unknown fields include everything the application supplies (candidates,
+ * scores, ranks, evidence values): a draft carrying any of them is rejected,
+ * not stripped.
  *
  * STRUCTURE ONLY. A valid draft may still name players, formations or metrics
  * that no tool returned: transfer-analysis.evidence.ts resolves references
  * against the run's retained evidence.
  *
- * A candidate for a position without a scoring profile (goalkeeper) is
- * structurally valid: the scorer reports it as unsupported_position, so it
- * costs one candidate rather than the whole run.
+ * A need in a position without a scoring profile (goalkeeper) is valid: it is
+ * reported, as a role for which no candidate can be scored.
  */
 
 /** The parts of the request a draft must respect. */
-export type DraftCriteria = Pick<
-  TransferAnalysisCriteria,
-  'recommendationCount' | 'positions'
->;
+export type DraftCriteria = Pick<TransferAnalysisCriteria, 'positions'>;
 
 export class InvalidTransferAnalysisDraftError extends Error {
   constructor(readonly issues: readonly string[]) {
@@ -79,11 +71,8 @@ export function decodeTransferAnalysisDraft(
 }
 
 const DRAFT_FIELDS = [
-  'executiveSummary',
   'tacticalAssessment',
   'squadNeeds',
-  'candidates',
-  'shortfallReason',
   'missingEvidence',
 ] as const satisfies readonly (keyof TransferAnalysisDraft)[];
 
@@ -98,11 +87,6 @@ export function parseTransferAnalysisDraft(
     throw new InvalidTransferAnalysisDraftError(issues);
   }
 
-  const executiveSummary = text(
-    draft.executiveSummary,
-    'executiveSummary',
-    issues,
-  );
   const tacticalAssessment = tactical(
     draft.tacticalAssessment,
     'tacticalAssessment',
@@ -116,18 +100,6 @@ export function parseTransferAnalysisDraft(
     issues,
     squadNeed,
   );
-  const candidates = list(
-    draft.candidates,
-    'candidates',
-    0,
-    draftCandidateLimit(criteria.recommendationCount),
-    issues,
-    candidate,
-  );
-  let shortfallReason =
-    draft.shortfallReason === null
-      ? null
-      : text(draft.shortfallReason, 'shortfallReason', issues);
   const missingEvidence = textList(
     draft.missingEvidence,
     'missingEvidence',
@@ -139,38 +111,14 @@ export function parseTransferAnalysisDraft(
     checkSquadNeeds(squadNeeds, criteria, issues);
   }
 
-  if (candidates) {
-    checkCandidates(candidates, squadNeeds, criteria, issues);
-
-    const enough = candidates.length >= criteria.recommendationCount;
-
-    if (!enough && draft.shortfallReason === null) {
-      issues.push(
-        `shortfallReason must explain why only ${candidates.length} candidates are proposed for ${criteria.recommendationCount} requested recommendations`,
-      );
-    }
-
-    // A reason given alongside enough candidates is redundant, not wrong:
-    // it is dropped rather than failing the run. Its type is still checked
-    // above, so a malformed value is rejected. Any shortfall the report shows
-    // is derived later from the candidates that pass verification and scoring.
-    if (enough) {
-      shortfallReason = null;
-    }
-
-    if (candidates.length === 0 && missingEvidence?.length === 0) {
-      issues.push(
-        'missingEvidence must not be empty when no candidate is proposed',
-      );
-    }
+  if (squadNeeds?.length === 0 && missingEvidence?.length === 0) {
+    issues.push('missingEvidence must not be empty when no need is identified');
   }
 
   if (
     issues.length > 0 ||
-    executiveSummary === null ||
     !tacticalAssessment ||
     !squadNeeds ||
-    !candidates ||
     !missingEvidence
   ) {
     throw new InvalidTransferAnalysisDraftError(
@@ -178,14 +126,7 @@ export function parseTransferAnalysisDraft(
     );
   }
 
-  return {
-    executiveSummary,
-    tacticalAssessment,
-    squadNeeds,
-    candidates,
-    shortfallReason,
-    missingEvidence,
-  };
+  return { tacticalAssessment, squadNeeds, missingEvidence };
 }
 
 // --- Cross-field rules -------------------------------------------------------
@@ -207,35 +148,6 @@ function checkSquadNeeds(
       issues.push(
         `squadNeeds[${index}].position "${need.position}" is outside the requested positions`,
       );
-    }
-  });
-}
-
-function checkCandidates(
-  candidates: readonly DraftCandidate[],
-  squadNeeds: readonly DraftSquadNeed[] | null,
-  criteria: DraftCriteria,
-  issues: string[],
-): void {
-  unique(
-    candidates.map((item) => item.playerId),
-    'candidates',
-    'playerId',
-    issues,
-  );
-
-  candidates.forEach(({ role }, index) => {
-    const field = `candidates[${index}].role.position "${role.position}"`;
-
-    if (
-      squadNeeds &&
-      !squadNeeds.some((need) => need.position === role.position)
-    ) {
-      issues.push(`${field} is not an identified squad need`);
-    }
-
-    if (criteria.positions && !criteria.positions.includes(role.position)) {
-      issues.push(`${field} is outside the requested positions`);
     }
   });
 }
@@ -318,7 +230,13 @@ function squadNeed(
   const record = exactObject(
     value,
     field,
-    ['position', 'priority', 'rationale', 'evidence'] as const,
+    [
+      'position',
+      'priority',
+      'rationale',
+      'roleDescription',
+      'evidence',
+    ] as const,
     issues,
   );
 
@@ -339,10 +257,19 @@ function squadNeed(
     issues,
   );
   const rationale = text(record.rationale, `${field}.rationale`, issues);
+  const roleDescription = text(
+    record.roleDescription,
+    `${field}.roleDescription`,
+    issues,
+  );
   const evidence = referenceList(record.evidence, `${field}.evidence`, issues);
 
-  return position && priority && rationale !== null && evidence
-    ? { position, priority, rationale, evidence }
+  return position &&
+    priority &&
+    rationale !== null &&
+    roleDescription !== null &&
+    evidence
+    ? { position, priority, rationale, roleDescription, evidence }
     : null;
 }
 
@@ -452,70 +379,4 @@ function playerMetricId(
   }
 
   return definition.id;
-}
-
-// --- Candidates --------------------------------------------------------------
-
-const CANDIDATE_FIELDS = [
-  'playerId',
-  'role',
-  'relevantMetrics',
-  'explanation',
-  'strengths',
-  'risks',
-  'uncertainties',
-] as const satisfies readonly (keyof DraftCandidate)[];
-
-function candidate(
-  value: unknown,
-  field: string,
-  issues: string[],
-): DraftCandidate | null {
-  const record = exactObject(value, field, CANDIDATE_FIELDS, issues);
-
-  if (!record) {
-    return null;
-  }
-
-  const playerId = requiredId(record.playerId, `${field}.playerId`, issues);
-  const role = recruitmentRole(record.role, `${field}.role`, issues);
-  const relevantMetrics = list(
-    record.relevantMetrics,
-    `${field}.relevantMetrics`,
-    1,
-    DRAFT_CANDIDATE_LIMITS.maxRelevantMetrics,
-    issues,
-    playerMetricId,
-  );
-  const explanation = text(record.explanation, `${field}.explanation`, issues);
-  const strengths = textList(record.strengths, `${field}.strengths`, 1, issues);
-  const risks = textList(record.risks, `${field}.risks`, 0, issues);
-  const uncertainties = textList(
-    record.uncertainties,
-    `${field}.uncertainties`,
-    0,
-    issues,
-  );
-
-  if (relevantMetrics) {
-    unique(relevantMetrics, `${field}.relevantMetrics`, 'metric', issues);
-  }
-
-  return playerId !== null &&
-    role &&
-    relevantMetrics &&
-    explanation !== null &&
-    strengths &&
-    risks &&
-    uncertainties
-    ? {
-        playerId,
-        role,
-        relevantMetrics,
-        explanation,
-        strengths,
-        risks,
-        uncertainties,
-      }
-    : null;
 }

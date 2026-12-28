@@ -77,6 +77,14 @@ import {
 import { RECRUITMENT_EVIDENCE_LIMITS } from './recruitment-evidence/recruitment-evidence.file.js';
 import { performanceMetricUnitOf } from './performance-metric-units.js';
 import {
+  checkRankingOrder,
+  checkSelection,
+  recommendationRanking,
+  recruitmentSummary,
+  shortfallCauses,
+} from './selection/recruitment-selection.validation.js';
+import { BUDGET_ENFORCEMENTS } from './selection/recruitment-selection.dto.js';
+import {
   boundedNumber,
   count,
   countsOf,
@@ -128,6 +136,8 @@ export {
  *   follow from its own standings;
  * - a feasibility finding that does not follow from the policy and the
  *   evidence it quotes;
+ * - a ranking tier, order or pool count that does not follow from the ranking
+ *   policy, or a player whom the requested policy excludes;
  * - more recommendations than requested, or fewer without a reason.
  *
  * It cannot check that a value is the one a tool returned: that needs the
@@ -240,7 +250,7 @@ function requestCriteria(
 }
 
 /**
- * Null when there is no policy, or an empty one. Any field but the two is
+ * Null when there is no policy, or an empty one. Any other field is
  * rejected, so a total transfer budget is never mistaken for the maximum per
  * player.
  */
@@ -256,7 +266,11 @@ function recruitmentPolicy(
   const policy = plainObject(
     value,
     field,
-    ['maxFeePerPlayerGbp', 'excludedSellingClubIds'] as const,
+    [
+      'maxFeePerPlayerGbp',
+      'excludedSellingClubIds',
+      'budgetEnforcement',
+    ] as const,
     issues,
   );
 
@@ -275,6 +289,26 @@ function recruitmentPolicy(
           RECRUITMENT_EVIDENCE_LIMITS.maxFeeGbp,
           issues,
         );
+  const enforcement =
+    policy.budgetEnforcement === undefined || policy.budgetEnforcement === null
+      ? 'advisory'
+      : oneOf(
+          policy.budgetEnforcement,
+          `${field}.budgetEnforcement`,
+          BUDGET_ENFORCEMENTS,
+          issues,
+        );
+
+  if (
+    enforcement === 'strict' &&
+    (policy.maxFeePerPlayerGbp === undefined ||
+      policy.maxFeePerPlayerGbp === null)
+  ) {
+    issues.push(
+      `${field}.budgetEnforcement "strict" needs a maxFeePerPlayerGbp to enforce`,
+    );
+  }
+
   // Trimmed: an exclusion must not fail to match because of a stray space.
   const excludedSellingClubIds = optionalArray(
     policy.excludedSellingClubIds,
@@ -293,6 +327,7 @@ function recruitmentPolicy(
     : {
         maxFeePerPlayerGbp,
         excludedSellingClubIds: [...new Set(excludedSellingClubIds)],
+        ...(enforcement === 'strict' && { budgetEnforcement: enforcement }),
       };
 }
 
@@ -361,7 +396,13 @@ export function parseTransferAnalysisResult(
   input: unknown,
 ): TransferAnalysisResult {
   const issues: string[] = [];
-  const result = exactObject(input, 'result', RESULT_FIELDS, issues);
+  // Absent from results stored before the application selected candidates.
+  const result = exactObject(
+    input,
+    'result',
+    withPresent(input, RESULT_FIELDS, ['recruitment'] as const),
+    issues,
+  );
 
   if (!result) {
     throw new InvalidTransferAnalysisResultError(issues);
@@ -430,6 +471,10 @@ export function parseTransferAnalysisResult(
     limitation,
   );
 
+  const recruitment = Object.hasOwn(result, 'recruitment')
+    ? recruitmentSummary(result.recruitment, 'recruitment', issues)
+    : undefined;
+
   if (squadNeeds) {
     unique(
       squadNeeds.map((need) => need.position),
@@ -452,7 +497,21 @@ export function parseTransferAnalysisResult(
   }
 
   if (recommendations) {
-    checkRecommendations(recommendations, criteria, squadNeeds, issues);
+    checkRecommendations(
+      recommendations,
+      criteria,
+      squadNeeds,
+      recruitment !== undefined,
+      issues,
+    );
+
+    if (recruitment) {
+      checkSelection(
+        recruitment,
+        { criteria, squadNeeds, recommendations, shortfall, dataCoverage },
+        issues,
+      );
+    }
   }
 
   if (outcome && recommendations) {
@@ -478,7 +537,8 @@ export function parseTransferAnalysisResult(
     (result.shortfall !== null && !shortfall) ||
     !missingEvidence ||
     !dataCoverage ||
-    !limitations
+    !limitations ||
+    recruitment === null
   ) {
     throw new InvalidTransferAnalysisResultError(
       issues.length ? issues : ['result is invalid'],
@@ -496,6 +556,7 @@ export function parseTransferAnalysisResult(
     missingEvidence,
     dataCoverage,
     limitations,
+    ...(recruitment && { recruitment }),
   };
 }
 
@@ -515,7 +576,12 @@ function checkOutcome(
       issues.push('an insufficient_evidence result must not recommend players');
     }
 
-    if (missingEvidence?.length === 0) {
+    // Players excluded by policy are no gap in the football evidence.
+    const excludedByPolicy = shortfall?.causes?.some(
+      (cause) => cause.code === 'policy_exclusion',
+    );
+
+    if (missingEvidence?.length === 0 && !excludedByPolicy) {
       issues.push(
         'an insufficient_evidence result must identify missingEvidence',
       );
@@ -578,6 +644,7 @@ function checkRecommendations(
   recommendations: TransferRecommendation[],
   criteria: TransferAnalysisCriteria | null,
   squadNeeds: SquadNeed[] | null,
+  ranked: boolean,
   issues: string[],
 ): void {
   unique(
@@ -588,6 +655,12 @@ function checkRecommendations(
   );
 
   const needPositions = squadNeeds?.map((need) => need.position) ?? null;
+  const allRanked =
+    ranked && recommendations.every((item) => item.ranking !== undefined);
+
+  if (allRanked) {
+    checkRankingOrder(recommendations, issues);
+  }
 
   recommendations.forEach((item, index) => {
     const field = `recommendations[${index}]`;
@@ -598,7 +671,13 @@ function checkRecommendations(
       );
     }
 
+    if (!ranked && item.ranking) {
+      issues.push(`${field}.ranking needs the recruitment summary`);
+    }
+
+    // Older results are in score order; the others by the ranking policy.
     if (
+      !allRanked &&
       index > 0 &&
       item.suitability.score > recommendations[index - 1].suitability.score
     ) {
@@ -676,6 +755,7 @@ function checkRecommendations(
           playerId: item.player.playerId,
           observedClub: item.mostRecentObservedClub,
           competitiveContext: item.competitiveContext,
+          ranked,
         },
         `${field}.feasibility`,
         issues,
@@ -1392,6 +1472,7 @@ function recommendation(
     withPresent(value, RECOMMENDATION_FIELDS, [
       'competitiveContext',
       'feasibility',
+      'ranking',
     ] as const),
     issues,
   );
@@ -1463,6 +1544,10 @@ function recommendation(
     ? transferFeasibility(record.feasibility, `${field}.feasibility`, issues)
     : undefined;
 
+  const ranking = Object.hasOwn(record, 'ranking')
+    ? recommendationRanking(record.ranking, `${field}.ranking`, issues)
+    : undefined;
+
   if (statistics) {
     unique(
       statistics.map((item) => item.metric),
@@ -1486,7 +1571,8 @@ function recommendation(
     risks &&
     uncertainties &&
     context !== null &&
-    feasibility !== null
+    feasibility !== null &&
+    ranking !== null
     ? {
         rank,
         player: { playerId: player.playerId, name: player.name },
@@ -1503,6 +1589,7 @@ function recommendation(
         uncertainties,
         ...(context && { competitiveContext: context }),
         ...(feasibility && { feasibility }),
+        ...(ranking && { ranking }),
       }
     : null;
 }
@@ -2520,7 +2607,11 @@ function recommendationShortfall(
   const record = exactObject(
     value,
     field,
-    ['requested', 'provided', 'reason'] as const,
+    withPresent(
+      value,
+      ['requested', 'provided', 'reason'] as const,
+      ['causes'] as const,
+    ),
     issues,
   );
 
@@ -2532,8 +2623,15 @@ function recommendationShortfall(
   const provided = count(record.provided, `${field}.provided`, issues);
   const reason = text(record.reason, `${field}.reason`, issues);
 
-  return requested !== null && provided !== null && reason !== null
-    ? { requested, provided, reason }
+  const causes = Object.hasOwn(record, 'causes')
+    ? shortfallCauses(record.causes, `${field}.causes`, issues)
+    : undefined;
+
+  return requested !== null &&
+    provided !== null &&
+    reason !== null &&
+    causes !== null
+    ? { requested, provided, reason, ...(causes && { causes }) }
     : null;
 }
 

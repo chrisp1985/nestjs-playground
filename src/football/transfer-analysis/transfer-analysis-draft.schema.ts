@@ -1,6 +1,5 @@
 import { OBSERVED_POSITIONS } from '../squad/position-mapping.js';
 import type {
-  DraftCandidate,
   DraftObservation,
   DraftSquadNeed,
   DraftTacticalAssessment,
@@ -22,9 +21,8 @@ import { POSITIONS_OR_UNKNOWN } from './transfer-analysis.validation.js';
  * It uses only what Anthropic's structured outputs support: every object
  * lists all of its keys as required, with additionalProperties false; unions
  * use anyOf; minItems is 0 or 1; there are no maxItems, length or numeric
- * bounds. Everything the schema cannot express (list sizes, the candidate
- * limit, uniqueness, metric ids, measure-to-method rules, cross-field rules)
- * is still enforced by transfer-analysis-draft.validation.ts, and references
+ * bounds. Everything the schema cannot express (list sizes,
+ * uniqueness, metric ids, measure-to-method rules, cross-field rules) is still enforced by transfer-analysis-draft.validation.ts, and references
  * are still verified against the run's evidence. The schema reduces malformed
  * drafts; it is not a substitute for validation.
  *
@@ -32,10 +30,10 @@ import { POSITIONS_OR_UNKNOWN } from './transfer-analysis.validation.js';
  * transfer-analysis-draft.schema.spec.ts.
  */
 
-type JsonSchema = Record<string, unknown>;
+export type JsonSchema = Record<string, unknown>;
 
 /** An object whose keys are all required and no others allowed. */
-function closedObject<Key extends string>(
+export function closedObject<Key extends string>(
   properties: Record<Key, JsonSchema>,
 ): JsonSchema {
   return {
@@ -46,9 +44,9 @@ function closedObject<Key extends string>(
   };
 }
 
-const text = { type: 'string' } as const;
+export const text = { type: 'string' } as const;
 
-function list(items: JsonSchema, minItems: 0 | 1 = 0): JsonSchema {
+export function list(items: JsonSchema, minItems: 0 | 1 = 0): JsonSchema {
   return minItems === 0
     ? { type: 'array', items }
     : { type: 'array', items, minItems };
@@ -103,28 +101,13 @@ const squadNeed: Record<keyof DraftSquadNeed, JsonSchema> = {
   position: stringEnum(OBSERVED_POSITIONS),
   priority: stringEnum(PRIORITIES),
   rationale: text,
+  roleDescription: text,
   evidence: list({ $ref: '#/$defs/evidenceReference' }, 1),
 };
 
-const candidate: Record<keyof DraftCandidate, JsonSchema> = {
-  playerId: text,
-  role: closedObject({
-    position: stringEnum(OBSERVED_POSITIONS),
-    description: text,
-  }),
-  relevantMetrics: list(text, 1),
-  explanation: text,
-  strengths: list(text, 1),
-  risks: list(text),
-  uncertainties: list(text),
-};
-
 const draft: Record<keyof TransferAnalysisDraft, JsonSchema> = {
-  executiveSummary: text,
   tacticalAssessment: closedObject(tacticalAssessment),
   squadNeeds: list(closedObject(squadNeed)),
-  candidates: list(closedObject(candidate)),
-  shortfallReason: { anyOf: [text, { type: 'null' }] },
   missingEvidence: list(text),
 };
 

@@ -22,7 +22,7 @@ import {
 } from '../src/agent/agent-llm.service.js';
 import {
   ACADEMY_PROMOTION_TOOLS,
-  TRANSFER_ASSESSMENT_TOOLS,
+  CLUB_ANALYSIS_TOOLS,
 } from '../src/agent/agent-tool-sets.js';
 import { AgentExecutionSubmissionService } from '../src/agent/runs/agent-execution-submission.service.js';
 import { AgentExecutionWorkerService } from '../src/agent/runs/agent-execution-worker.service.js';
@@ -44,7 +44,9 @@ import {
 import { parseTransferAnalysisResult } from '../src/football/transfer-analysis/transfer-analysis.validation.js';
 import { AgentExecutionConsumerService } from '../src/sqs/agent-execution-consumer.service.js';
 import { AgentExecutionPublisherService } from '../src/sqs/agent-execution-publisher.service.js';
+import { DocumentIngestionConsumerService } from '../src/sqs/document-ingestion-consumer.service.js';
 import type { AgentExecutionMessage } from '../src/sqs/messages/agent-execution.message.js';
+import { SqsConsumerService } from '../src/sqs/sqs-consumer.service.js';
 
 /*
  * Durable transfer analysis through the real AppModule and the docker
@@ -52,7 +54,7 @@ import type { AgentExecutionMessage } from '../src/sqs/messages/agent-execution.
  * TransferAnalysisService, tools and event persistence.
  *
  * Nothing external is called: the LLM is a scripted fake, the SQS publisher
- * records messages instead of sending them, and the SQS consumer is replaced
+ * records messages instead of sending them, and every SQS consumer is replaced
  * so that app.init() starts no polling. Every run created here is deleted.
  */
 
@@ -62,6 +64,8 @@ const SEASON = '2026/2027';
 const LEAGUE = 'l_4WFCIZ';
 
 describe('Transfer analysis execution (e2e)', () => {
+  /** Some club of the ingested data; excluded clubs must exist. */
+  let knownClub: string;
   let app: INestApplication;
   let dataSource: DataSource;
   let runs: AgentRunService;
@@ -134,6 +138,10 @@ describe('Transfer analysis execution (e2e)', () => {
       })
       .overrideProvider(AgentExecutionConsumerService)
       .useValue({})
+      .overrideProvider(SqsConsumerService)
+      .useValue({})
+      .overrideProvider(DocumentIngestionConsumerService)
+      .useValue({})
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -142,6 +150,13 @@ describe('Transfer analysis execution (e2e)', () => {
     dataSource = app.get(DataSource);
     runs = app.get(AgentRunService);
     worker = app.get(AgentExecutionWorkerService);
+
+    const [club]: { clubId: string }[] = await dataSource.query(
+      'SELECT home_club_id AS "clubId" FROM football_matches WHERE league_id = $1 LIMIT 1',
+      [LEAGUE],
+    );
+
+    knownClub = club.clubId;
   });
 
   beforeEach(() => {
@@ -271,12 +286,14 @@ describe('Transfer analysis execution (e2e)', () => {
         recommendationCount: 1,
         recruitmentPolicy: {
           maxFeePerPlayerGbp: 20_000_000,
-          excludedSellingClubIds: ['c_e2e_rival', ' c_e2e_rival '],
+          excludedSellingClubIds: [knownClub, ` ${knownClub} `],
+          budgetEnforcement: 'strict',
         },
       });
       const recruitmentPolicy = {
         maxFeePerPlayerGbp: 20_000_000,
-        excludedSellingClubIds: ['c_e2e_rival'],
+        excludedSellingClubIds: [knownClub],
+        budgetEnforcement: 'strict',
       };
 
       expect((await runs.findById(runId))?.request).toEqual({
@@ -295,7 +312,6 @@ describe('Transfer analysis execution (e2e)', () => {
           season: SEASON,
         }),
         text({
-          executiveSummary: 'The club is not in the ingested data.',
           tacticalAssessment: {
             status: 'insufficient_evidence',
             summary: 'No matches of the club were found.',
@@ -303,8 +319,6 @@ describe('Transfer analysis execution (e2e)', () => {
             limitations: [],
           },
           squadNeeds: [],
-          candidates: [],
-          shortfallReason: 'The club could not be analysed.',
           missingEvidence: ['Matches of the club.'],
         }),
       );
@@ -321,7 +335,28 @@ describe('Transfer analysis execution (e2e)', () => {
         },
       );
       // The LLM is not told of the policy.
-      expect(JSON.stringify(llmRequests)).not.toContain('c_e2e_rival');
+      expect(JSON.stringify(llmRequests)).not.toContain(knownClub);
+    });
+
+    it('rejects an excluded club that is not in the local data', async () => {
+      const before = await runCount(UNKNOWN_CLUB);
+      const response = await request(app.getHttpServer())
+        .post('/football/transfer-analyses')
+        .send({
+          clubId: UNKNOWN_CLUB,
+          season: SEASON,
+          recommendationCount: 1,
+          recruitmentPolicy: {
+            excludedSellingClubIds: [knownClub, 'c_e2e_rival'],
+          },
+        })
+        .expect(400);
+
+      expect(response.body.message).toEqual([
+        'request.recruitmentPolicy.excludedSellingClubIds has clubs that are not in the local club data: c_e2e_rival',
+      ]);
+      expect(await runCount(UNKNOWN_CLUB)).toBe(before);
+      expect(published).toEqual([]);
     });
 
     it('stores no policy key for a request without one', async () => {
@@ -408,7 +443,6 @@ describe('Transfer analysis execution (e2e)', () => {
           season: SEASON,
         }),
         text({
-          executiveSummary: 'The club is not in the ingested data.',
           tacticalAssessment: {
             status: 'insufficient_evidence',
             summary: 'No matches of the club were found.',
@@ -416,8 +450,6 @@ describe('Transfer analysis execution (e2e)', () => {
             limitations: [],
           },
           squadNeeds: [],
-          candidates: [],
-          shortfallReason: 'The club could not be analysed.',
           missingEvidence: ['Matches of the club.'],
         }),
       );
@@ -461,6 +493,7 @@ describe('Transfer analysis execution (e2e)', () => {
       // workflow reports as missing evidence rather than a failure.
       expect(events.map((event) => event.eventType)).toEqual([
         'agent_started',
+        'phase_started',
         'llm_call_started',
         'llm_call_completed',
         'tool_requested',
@@ -468,13 +501,18 @@ describe('Transfer analysis execution (e2e)', () => {
         'tool_failed',
         'llm_call_started',
         'llm_call_completed',
+        'phase_completed',
+        'phase_started',
+        'phase_completed',
+        'phase_started',
+        'phase_completed',
         'agent_completed',
       ]);
 
       // The transfer workflow is offered its read-only tools only.
       for (const llmRequest of llmRequests) {
         expect(llmRequest.tools.map((tool) => tool.name).sort()).toEqual(
-          [...TRANSFER_ASSESSMENT_TOOLS].sort(),
+          [...CLUB_ANALYSIS_TOOLS].sort(),
         );
       }
 
@@ -485,7 +523,7 @@ describe('Transfer analysis execution (e2e)', () => {
       expect(await runs.listEvents(runId)).toHaveLength(events.length);
     });
 
-    it('queues a run for retry, with the reason, when the completed agent returns a malformed draft', async () => {
+    it('queues a run for retry, with the reason, when the club analysis returns a malformed draft', async () => {
       const runId = await submit({
         clubId: UNKNOWN_CLUB,
         season: SEASON,
@@ -499,7 +537,6 @@ describe('Transfer analysis execution (e2e)', () => {
           season: SEASON,
         }),
         text({
-          executiveSummary: 'The club is not in the ingested data.',
           tacticalAssessment: {
             status: 'insufficient_evidence',
             summary: 'No matches of the club were found.',
@@ -507,8 +544,6 @@ describe('Transfer analysis execution (e2e)', () => {
             limitations: ['No ingested matches', 'No tactical metrics'],
           },
           squadNeeds: [],
-          candidates: [],
-          shortfallReason: 'The club could not be analysed.',
           missingEvidence: ['Matches of the club.'],
         }),
       );
@@ -518,7 +553,7 @@ describe('Transfer analysis execution (e2e)', () => {
       );
 
       const reason =
-        'The agent completed, but its draft failed validation: ' +
+        'The club analysis finished, but its draft failed validation: ' +
         'tacticalAssessment.limitations[0] must be an object; ' +
         'tacticalAssessment.limitations[1] must be an object.';
 
@@ -531,9 +566,9 @@ describe('Transfer analysis execution (e2e)', () => {
 
       const events = await runs.listEvents(runId);
 
-      // The agent run succeeded; the attempt failed after it.
+      // Never a completion: the workflow failed after the club analysis.
       expect(events.map((event) => event.eventType).slice(-2)).toEqual([
-        'agent_completed',
+        'agent_failed',
         'attempt_failed',
       ]);
       expect(events.at(-1)?.payload).toMatchObject({

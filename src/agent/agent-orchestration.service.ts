@@ -374,7 +374,7 @@ export class AgentOrchestrationService {
  * Settles as the promise does, or rejects with the signal's reason as soon as
  * it aborts. A late settlement is ignored, and a late rejection handled.
  */
-function untilAborted<T>(
+export function untilAborted<T>(
     promise: Promise<T>,
     signal: AbortSignal,
 ): Promise<T> {

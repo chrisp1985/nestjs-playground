@@ -224,3 +224,29 @@ describe('RecruitmentEvidenceService', () => {
     expect(log).toHaveBeenCalledOnce();
   });
 });
+
+describe('the optional rivalry seed', () => {
+  const seed = 'db/recruitment-evidence/rivalries.json';
+
+  it('is a valid evidence file holding sourced rivalries only', async () => {
+    const source = await ConfiguredRecruitmentEvidenceSource.fromFile(seed);
+    const evidence = await source.findEvidence({
+      playerIds: [],
+      clubIds: ['t_1gkhxH', 't_4A7FfD'],
+    });
+
+    expect(evidence).toEqual({
+      ...noRecruitmentEvidence(),
+      rivalries: [
+        {
+          recordId: 'rivalry-arsenal-tottenham',
+          source: 'Arsenal.com',
+          reference:
+            'https://www.arsenal.com/feature/20.-spurs-beaten-on-their-first-visit-abRgL0w1Vifg',
+          asOfDate: '2017-06-01',
+          clubIds: ['t_1gkhxH', 't_4A7FfD'],
+        },
+      ],
+    });
+  });
+});

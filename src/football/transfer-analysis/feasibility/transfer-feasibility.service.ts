@@ -67,7 +67,8 @@ export const MAX_CITED_RECORDS = 10;
  * Deterministic and free of I/O: the evidence, and the date it is judged on,
  * are gathered beforehand (see RecruitmentEvidenceService).
  *
- * Plays no part in suitability, selection or ranking.
+ * Plays no part in suitability. It decides nothing itself: see
+ * selection/recruitment-ranking.policy.ts for what follows from it.
  */
 @Injectable()
 export class TransferFeasibilityService {
@@ -413,7 +414,7 @@ function policyAssessment(
 
   return {
     status: policyStatus(policy, flags),
-    appliedToSelection: false,
+    appliedToSelection: policy !== undefined,
     flags: flags.map((flag) => ({
       ...flag,
       statement: describeFlag(flag, name),
@@ -455,7 +456,7 @@ function limitations(
     'The selling club is taken to be the most recent observed club, which does not establish current registration.',
     ...(policy
       ? [
-          'The recruitment policy is a scenario set in the request, not a verified club budget. It did not influence selection or ranking.',
+          'The recruitment policy is a scenario set in the request, not a verified club budget. It was applied when the candidates were selected and ranked.',
         ]
       : []),
     ...(policy && policy.maxFeePerPlayerGbp !== null

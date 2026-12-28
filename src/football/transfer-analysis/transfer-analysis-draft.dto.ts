@@ -3,25 +3,20 @@ import type {
   FormationEvidence,
   PlayerMetricEvidence,
   PositionUsageEvidence,
-  RecruitmentRole,
   SquadNeed,
   TacticalAssessment,
   TacticalObservation,
   TeamMetricEvidence,
-  TransferRecommendation,
 } from './transfer-analysis.dto.js';
 
 /*
- * The intermediate contract between the LLM and the application: what
- * TRANSFER_ANALYSIS_SYSTEM_PROMPT asks the LLM to return. It is NOT a
- * TransferAnalysisResult. The LLM supplies judgement, prose and references;
- * the application verifies the references and assembles the result.
+ * The contract between the club analysis agent and the application: what
+ * TRANSFER_ANALYSIS_SYSTEM_PROMPT asks the LLM to return. The LLM analyses
+ * the recruiting club only; it names no candidates and has no tool to find
+ * them.
  *
  * Who produces each field of TransferAnalysisResult:
  *
- *   outcome                        application: from the final recommendations
- *   criteria                       application: the validated request
- *   executiveSummary               LLM
  *   tacticalAssessment
  *     status, summary              LLM
  *     characteristics, limitations LLM statements; evidence resolved (below)
@@ -29,58 +24,24 @@ import type {
  *                                  application: tactical profile
  *   squadNeeds                     LLM; evidence resolved (below)
  *   recommendations[]
- *     player.playerId              LLM, checked against the search results
- *     role, explanation, strengths, risks, uncertainties
- *                                  LLM
- *     player.name, mostRecentObservedClub, league, observedPositions
- *                                  application: candidate data
- *     suitability, evidenceConfidence
- *                                  application: SuitabilityScoringService
- *     rank                         application: suitability score order
- *     statistics                   application: the scorer's statistics, plus
- *                                  the LLM's relevantMetrics, with values,
- *                                  units and coverage from candidate data
- *   shortfall.requested, provided  application
- *   shortfall.reason               LLM shortfallReason and/or the scorer's
- *                                  reasons for candidates it could not score
- *   missingEvidence                LLM; application may add to it
- *   dataCoverage                   application: tool and service coverage
- *   limitations                    application: standing codes, and the others
- *                                  from coverage and tool limitations
+ *     role                         LLM: the squad need the player answers
+ *     explanation, strengths, risks, uncertainties
+ *                                  application, or a separate LLM phase that
+ *                                  sees only the final list (narrative/)
+ *     everything else              application (selection/, scoring/, ...)
+ *   executiveSummary               as for the explanations
+ *   missingEvidence                LLM; the application adds to it
+ *   everything else                application
  *
  * Evidence is cited by reference, without values: the application looks up
  * the value and coverage in the data the tools returned, so a figure in an
- * `evidence` or `statistics` field can never be one the LLM made up. A
- * reference that does not resolve must be rejected, not repaired.
- *
- * `candidates` are proposals for evaluation, not recommendations. Reserves
- * are allowed (see draftCandidateLimit) so that one the scorer rejects can be
- * replaced; the application keeps at most criteria.recommendationCount of
- * them, by score.
+ * `evidence` field can never be one the LLM made up. A reference that does
+ * not resolve must be rejected, not repaired.
  *
  * The draft is untrusted input. transfer-analysis-draft.validation.ts checks
  * its structure only; transfer-analysis.evidence.ts verifies that its
- * references resolve to evidence the run retrieved, and
- * transfer-analysis.assembly.ts builds the result.
+ * references resolve to evidence the run retrieved.
  */
-
-export const DRAFT_CANDIDATE_LIMITS = {
-  perRequestedRecommendation: 2,
-  maxCandidates: 20,
-  /**
-   * Well below the final result's maxStatistics, which these metrics share
-   * with the scorer's own.
-   */
-  maxRelevantMetrics: 15,
-} as const;
-
-/** The most candidates a draft may propose, reserves included. */
-export function draftCandidateLimit(recommendationCount: number): number {
-  return Math.min(
-    recommendationCount * DRAFT_CANDIDATE_LIMITS.perRequestedRecommendation,
-    DRAFT_CANDIDATE_LIMITS.maxCandidates,
-  );
-}
 
 type ReferenceTo<
   Evidence extends AnalysisEvidence,
@@ -114,44 +75,21 @@ export interface DraftTacticalAssessment extends Pick<
   limitations: DraftObservation[];
 }
 
+/** A squad need, and the recruitment role that would answer it. */
 export interface DraftSquadNeed extends Pick<
   SquadNeed,
   'position' | 'priority' | 'rationale'
 > {
+  /** What a recruited player would do. */
+  roleDescription: string;
   /** At least one. */
   evidence: EvidenceReference[];
 }
 
-/** A proposed candidate: unscored and unranked. */
-export interface DraftCandidate extends Pick<
-  TransferRecommendation,
-  'explanation' | 'strengths' | 'risks' | 'uncertainties'
-> {
-  /** A playerId returned by a candidate search in this run. */
-  playerId: string;
-  /** `position` is the position of one of the draft's squad needs. */
-  role: RecruitmentRole;
-  /** Candidate metric ids the explanation relies on; 1 to 15, unique. */
-  relevantMetrics: string[];
-}
-
 export interface TransferAnalysisDraft {
-  /**
-   * Written before scoring, so it must not name, count or order candidates:
-   * the application may still drop or reorder them.
-   */
-  executiveSummary: string;
   tacticalAssessment: DraftTacticalAssessment;
-  /** At most one per position. */
+  /** At most one per position: each is one recruitment role. */
   squadNeeds: DraftSquadNeed[];
-  /**
-   * At most draftCandidateLimit(criteria.recommendationCount), each player
-   * once. Empty when the evidence justifies none. The order carries no
-   * meaning, so reserves are not marked.
-   */
-  candidates: DraftCandidate[];
-  /** Set exactly when there are fewer than recommendationCount candidates. */
-  shortfallReason: string | null;
-  /** At least one when there are no candidates. */
+  /** At least one when there is no squad need. */
   missingEvidence: string[];
 }

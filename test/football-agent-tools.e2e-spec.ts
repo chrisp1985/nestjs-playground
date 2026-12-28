@@ -14,6 +14,7 @@ import {
 import { AgentOrchestrationService } from '../src/agent/agent-orchestration.service.js';
 import {
     ACADEMY_PROMOTION_TOOLS,
+    CLUB_ANALYSIS_TOOLS,
     TRANSFER_ASSESSMENT_TOOLS,
 } from '../src/agent/agent-tool-sets.js';
 import { AgentToolRegistry } from '../src/agent/agent-tool-registry.service.js';
@@ -305,7 +306,6 @@ describe('Football agent tools (integration)', () => {
             }),
             text(
                 JSON.stringify({
-                    executiveSummary: 'The club is not in the ingested data.',
                     tacticalAssessment: {
                         status: 'insufficient_evidence',
                         summary: 'No matches of the club are ingested.',
@@ -313,8 +313,6 @@ describe('Football agent tools (integration)', () => {
                         limitations: [],
                     },
                     squadNeeds: [],
-                    candidates: [],
-                    shortfallReason: 'The club could not be analysed.',
                     missingEvidence: ['Ingested matches of the club.'],
                 }),
             ),
@@ -342,11 +340,11 @@ describe('Football agent tools (integration)', () => {
         });
         expect(usage).toMatchObject({ llmCalls: 2, toolCalls: 1 });
         expect(requests[0].tools.map((tool) => tool.name)).toEqual([
-            ...TRANSFER_ASSESSMENT_TOOLS,
+            ...CLUB_ANALYSIS_TOOLS,
         ]);
         expect(requests[0]).toMatchObject({
             maxOutputTokens: 16_000,
-            timeoutMs: 150_000,
+            timeoutMs: 120_000,
         });
         expect(events).toContainEqual(
             expect.objectContaining({
@@ -355,6 +353,73 @@ describe('Football agent tools (integration)', () => {
             }),
         );
     });
+
+    it('ranks the whole local pool for a role, though the LLM names nobody', async () => {
+        const season = '2026/2027';
+        const leagueId = 'l_4WFCIZ';
+        const [club]: { clubId: string }[] = await moduleRef
+            .get(DataSource)
+            .query(
+                `SELECT home_club_id AS "clubId" FROM football_matches
+                 WHERE league_id = $1 AND season = $2
+                 GROUP BY home_club_id ORDER BY count(*) DESC, home_club_id
+                 LIMIT 1`,
+                [leagueId, season],
+            );
+        const need = {
+            position: 'striker',
+            priority: 'high',
+            rationale: 'Observed usage of the position.',
+            roleDescription: 'Leads the line.',
+            evidence: [{ kind: 'position_usage', position: 'centre_back' }],
+        };
+        const scope = { clubId: club.clubId, season, leagueId };
+
+        script.push(
+            toolUse('toolu_1', 'get_team_tactical_profile', scope),
+            toolUse('toolu_2', 'get_squad_analysis', scope),
+            text(
+                JSON.stringify({
+                    tacticalAssessment: {
+                        status: 'insufficient_evidence',
+                        summary: 'Not judged by this test.',
+                        characteristics: [],
+                        limitations: [],
+                    },
+                    squadNeeds: [need],
+                    missingEvidence: [],
+                }),
+            ),
+            // The explanation is no valid one: the application writes it.
+            text('{}'),
+        );
+
+        const { result } = await moduleRef.get(TransferAnalysisService).analyse({
+            clubId: club.clubId,
+            season,
+            leagueId,
+            recruitmentLeagueIds: [leagueId],
+            recommendationCount: 5,
+        });
+        const { pool, roles, narrative } = result.recruitment!;
+
+        expect(parseTransferAnalysisResult(result)).toEqual(result);
+        expect(roles).toHaveLength(1);
+        // More than the 20 players the agent's own search could return.
+        expect(roles[0].pooledPlayers).toBeGreaterThan(20);
+        expect(roles[0].pooledPlayers).toBe(
+            Math.min(50, roles[0].eligiblePlayers),
+        );
+        expect(result.recommendations).toHaveLength(Math.min(5, pool.ranked));
+        expect(narrative).toEqual({
+            source: 'application',
+            fallbackReason: 'invalid',
+        });
+
+        for (const { league } of result.recommendations) {
+            expect(league.leagueId).toBe(leagueId);
+        }
+    }, 60_000);
 
     it('keeps the academy assessment to its own tools', async () => {
         requests.length = 0;

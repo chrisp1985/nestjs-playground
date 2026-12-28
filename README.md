@@ -531,6 +531,50 @@ It needs `VOYAGE_API_KEY` and a running database with `04-document-chunks.sql` a
 - `src/llm/evals/scouting-recommendation.spec.ts` is the start of some evals for the analysis step. Each case has an expected recommendation, e.g. a player with no senior match evidence should get `retain`, not `promote`. For now it checks hard-coded answers and doesn't call the model. Now that the policy comes from the documents, these are how I'll check it's actually being followed.
 - Removing the unused `training-policy-*` files.
 
+## Transfer analysis
+
+`POST /football/transfer-analyses` queues an analysis of one club. The worker runs it in three phases within a single deadline (210 s, inside the 4 minute lease):
+
+1. **Club analysis (LLM).** An agent with the player, squad and tactical tools works out how the club plays and which positions it needs. It has no candidate search, isn't told the recruitment leagues or policy, and can't name players. Every piece of evidence it cites is checked against what its tools returned.
+2. **Candidate selection (application).** For each supported need, players are found, scored, assessed and ranked by fixed rules. The LLM never sees the pool.
+3. **Explanation (LLM, optional).** One call with no tools gets only the final list and its verified facts. Its text is used only if the player IDs, order, fact references and figures all check out. Otherwise, or with `TRANSFER_ANALYSIS_NARRATIVE=false`, the application writes the text itself; the list is the same either way. `recruitment.narrative` says which one it was. The checks can't prove that a sentence means what its evidence says.
+
+### The candidate pool
+
+Each role takes up to `TRANSFER_ANALYSIS_POOL_LIMIT` players (50 by default and at most). The first search is ordered by minutes played. Only if more players are eligible than fit, up to two more searches order them by the metrics that matter most in the role's scoring profile, and the lists are merged in turn. All searches of an analysis must have read the same data, or it fails and is retried.
+
+**A truncated pool isn't a global top list**: a higher-scoring player may be outside it. `recruitment.roles` reports eligible and pooled players and `truncated` for each role, `recruitment.pool` counts who was unscorable, excluded or ranked, and a truncated pool adds a `candidate_pool_truncated` limitation.
+
+A pooled player is scored for every requested role they started in, and listed once, for the role with the highest score. Scores aren't calibrated between positions or leagues, so a list across roles is a rough comparison.
+
+### Ranking policy
+
+`recruitment_priority_tiers` 1.0.0 (`recruitment-ranking.policy.ts`) orders players by tier first:
+
+| Tier                         | Who                                                                                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no_identified_barrier`      | Nothing against them in the evidence and, if there's a maximum fee, an estimate within it                                                                                                    |
+| `needs_review`               | The fee is unknown or overlaps the maximum, one of several possible last clubs is excluded, or records conflict                                                                              |
+| `documented_adverse_signals` | A material sporting step down, a rivalry, a recent transfer, a materially lower reputation, reported unavailability, or (advisory mode) a fee estimate above the maximum |
+
+Within a tier the order is suitability score, evidence confidence, minutes, then player ID. It's an uncalibrated heuristic. It never changes the suitability score, so a player can rank below someone with a lower one, and `ranking.reasons` says why. Missing evidence is never an adverse signal, and "no identified barrier" doesn't mean a transfer is feasible.
+
+The list is never padded. If it's short, `shortfall.causes` keeps policy exclusions apart from missing football evidence.
+
+### Search performance
+
+Measured on the local database (6 leagues, 209 matches, 2,319 players):
+
+| Search                                    | Time per search |
+| ----------------------------------------- | --------------- |
+| One position, one league                  | about 0.5 s     |
+| One position, all leagues                 | 1.1–1.6 s       |
+| No position, all leagues                  | about 6 s       |
+| Selection for 2 roles, all leagues        | 4.8 s           |
+| Selection for 10 roles, all leagues       | 18.4 s          |
+
+Almost all of it is aggregating every metric of every player in scope, in memory; the number of players returned makes no difference. The selection always searches by position, runs at most three searches per role, three at a time, and has 60 s reserved for it and the explanation, so it needs no optimisation at this size. Searches without a position, more leagues or full seasons do: aggregate only the metrics a search uses, or store aggregates per player and season when matches are ingested. Do that before raising the limits or adding paging.
+
 ## Transfer feasibility
 
 `POST /football/transfer-analyses` accepts an optional `recruitmentPolicy`:
@@ -542,14 +586,16 @@ It needs `VOYAGE_API_KEY` and a running database with `04-document-chunks.sql` a
   "recommendationCount": 3,
   "recruitmentPolicy": {
     "maxFeePerPlayerGbp": 20000000,
-    "excludedSellingClubIds": ["<club id>"]
+    "excludedSellingClubIds": ["<club id>"],
+    "budgetEnforcement": "advisory"
   }
 }
 ```
 
 - The policy is a scenario you set, not a verified club budget. `maxFeePerPlayerGbp` applies to each player on its own; it's not a total transfer budget, and fees are never added up.
 - Each recommendation gets a `feasibility` block with the policy check, the fee comparison and separate signals for rivalry, recent transfers, availability, reputation and sporting level. Application rules calculate it, not the LLM, and there's no overall score or probability.
-- **It doesn't change who is recommended or in what order.** `feasibility.policy.status` is `would_be_excluded` for a player last observed at an excluded club. Fee estimates are uncertain, so a fee above the maximum (or unknown) gives `needs_review` instead.
+- **Excluded clubs always apply.** A player last observed at one is left out. IDs that aren't in the local data are rejected with a 400.
+- **`budgetEnforcement` is `advisory` by default**: nobody is left out over a fee, but an estimate above the maximum ranks them in the last tier. `strict` needs a maximum, and leaves out only players whose current estimates all agree and lie wholly above it. Unknown, overlapping, stale and conflicting estimates never exclude anyone.
 - Missing, stale and future-dated evidence is `unknown`: never zero, and never a "no".
 
 ### Recruitment evidence
@@ -580,6 +626,8 @@ It needs `VOYAGE_API_KEY` and a running database with `04-document-chunks.sql` a
 ```
 
 The other records are described in `recruitment-evidence.types.ts`. In the file, a reputation score names its methodology by `methodologyId` and `methodologyVersion`, and only scores with the same methodology are compared. Don't enter a market valuation as a fee estimate: it's a different figure. The file is read at startup, and the app won't start if it's invalid. To use a provider instead, bind another `RecruitmentEvidenceSource` in `TransferAnalysisModule`.
+
+`db/recruitment-evidence/rivalries.json` is an optional starting point, off by default. It holds one rivalry, Arsenal and Tottenham, from [Arsenal.com](https://www.arsenal.com/feature/20.-spurs-beaten-on-their-first-visit-abRgL0w1Vifg). Its `asOfDate` is the date shown above the article's headline. Manchester City and Manchester United aren't in it, because the date of [the source](https://www.mancity.com/news/mens/psychology-manchester-derby-63851900) couldn't be verified. Without `RECRUITMENT_EVIDENCE_FILE` every rivalry is unknown.
 
 The age limits and the 0.3 points per game that counts as a material sporting step down are heuristics, not calibrated. They're explained in `transfer-feasibility.thresholds.ts`, can be overridden through the `TRANSFER_FEASIBILITY_THRESHOLDS` provider, and are reported in every assessment.
 
@@ -613,6 +661,8 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `ANTHROPIC_API_KEY`      | when `LLM_PROVIDER=anthropic`    |                         | Anthropic API key                                                                 |
 | `ANTHROPIC_MODEL`        | when `LLM_PROVIDER=anthropic`    |                         | Claude model ID, e.g. `claude-sonnet-5-5`                                         |
 | `TRANSFER_ANALYSIS_STRUCTURED_OUTPUT` | no                  | `true`                  | Constrain the transfer analysis draft to its JSON Schema (Anthropic structured outputs); `false` turns it off |
+| `TRANSFER_ANALYSIS_POOL_LIMIT` | no                         | `50`                    | Most players considered for each recruitment role, 1–50, see [Transfer analysis](#transfer-analysis) |
+| `TRANSFER_ANALYSIS_NARRATIVE` | no                          | `true`                  | Let the LLM explain the finished list; `false` uses the application's own text |
 | `RECRUITMENT_EVIDENCE_FILE` | no                            |                         | JSON file of sourced recruitment evidence, see [Transfer feasibility](#transfer-feasibility); without it that evidence is reported as unknown |
 | `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
@@ -854,6 +904,8 @@ The document and embedding tests don't need a Voyage key either:
 - `test/integration/document-pipeline.integration.spec.ts`: ingests and chunks the real `promotion-policy.pdf`. It's a `.spec.ts` so it runs with `npm test`
 
 The e2e tests boot the whole application against the seeded Postgres, so run `docker compose up -d` first. They cover filtering, validation errors, the full create → update → delete cycle, and the `/api` and `/api-json` docs. The write tests delete the player they create, so the seed data stays intact.
+
+**Some e2e tests poll the real SQS queues.** `academy`, `app` and `metrics` start the whole app with its consumers, so they receive messages from whatever queues your `.env` names. Point the queue URLs and AWS credentials at something harmless first. `transfer-analysis-execution` replaces every consumer.
 
 ## Project structure
 

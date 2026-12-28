@@ -48,12 +48,17 @@ export function persistedTransferAnalysisCriteria(run: {
   return criteria;
 }
 
+/** Whether another attempt at the same stored request must fail too. */
+export function isPermanentTransferAnalysisFailure(error: unknown): boolean {
+  return error instanceof InvalidTransferAnalysisRequestError;
+}
+
 const MAX_REPORTED_ISSUES = 3;
 const MAX_ISSUE_LENGTH = 200;
 
 /**
- * A user-facing description of why an attempt failed after the agent itself
- * completed, for the run's persisted error message and events; null for any
+ * A user-facing description of why an attempt failed outside the agent run
+ * itself, for the run's persisted error message and events; null for any
  * other failure, whose details are not exposed.
  *
  * Validation and verification issues are written by the application (they
@@ -61,19 +66,28 @@ const MAX_ISSUE_LENGTH = 200;
  * to make a failed attempt understandable. A defect in the assembly is not
  * the LLM's output, so its issues are not.
  */
-export function describeTransferAnalysisFailure(
-  error: unknown,
-): string | null {
+export function describeTransferAnalysisFailure(error: unknown): string | null {
+  if (error instanceof InvalidTransferAnalysisRequestError) {
+    return `Invalid transfer analysis request: ${summariseIssues(error.issues)}`;
+  }
+
   if (error instanceof InvalidTransferAnalysisDraftError) {
-    return `The agent completed, but its draft failed validation: ${summariseIssues(error.issues)}`;
+    return `The club analysis finished, but its draft failed validation: ${summariseIssues(error.issues)}`;
+  }
+
+  if (
+    error instanceof TransferAnalysisFailedError &&
+    error.code === 'deadline_exceeded'
+  ) {
+    return 'The club analysis finished, but the analysis ran out of time before the candidates were ranked.';
   }
 
   if (error instanceof TransferAnalysisFailedError) {
-    return `The agent completed, but its draft failed evidence verification (${error.code}): ${summariseIssues(error.issues)}`;
+    return `The club analysis finished, but its evidence could not be verified (${error.code}): ${summariseIssues(error.issues)}`;
   }
 
   if (error instanceof InvalidTransferAnalysisResultError) {
-    return 'The agent completed, but the assembled report failed validation.';
+    return 'The candidates were ranked, but the assembled report failed validation.';
   }
 
   return null;

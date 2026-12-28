@@ -20,6 +20,7 @@ import {
 
 import {
     describeTransferAnalysisFailure,
+    isPermanentTransferAnalysisFailure,
     persistedTransferAnalysisCriteria,
     TRANSFER_ANALYSIS_RUN_TYPE,
 } from '../../football/transfer-analysis/transfer-analysis.run.js';
@@ -45,6 +46,8 @@ type RunPlan =
          * no function) for anything else, whose details are not exposed.
          */
         describeFailure?: (error: unknown) => string | null;
+        /** Whether a failure would recur, so that no retry is worthwhile. */
+        isPermanentFailure?: (error: unknown) => boolean;
     }
     | {
         failure: string;
@@ -131,8 +134,10 @@ export class AgentExecutionWorkerService {
 
             const description =
                 plan.describeFailure?.(error) ?? null;
+            const permanent =
+                plan.isPermanentFailure?.(error) ?? false;
             const retryScheduled =
-                receiveCount < MAX_RECEIVE_COUNT;
+                !permanent && receiveCount < MAX_RECEIVE_COUNT;
 
             await this.recordAttemptFailure(
                 runId,
@@ -150,7 +155,9 @@ export class AgentExecutionWorkerService {
                 await this.fail(
                     runId,
                     processingToken,
-                    description
+                    permanent
+                        ? (description ?? 'Agent execution failed')
+                        : description
                         ? `Agent execution retry limit reached. Last attempt: ${description}`
                         : 'Agent execution retry limit reached',
                 );
@@ -232,6 +239,7 @@ export class AgentExecutionWorkerService {
                         onEvent,
                     ),
                 describeFailure: describeTransferAnalysisFailure,
+                isPermanentFailure: isPermanentTransferAnalysisFailure,
             };
         } catch (error: unknown) {
             if (
@@ -252,8 +260,7 @@ export class AgentExecutionWorkerService {
 
     /**
      * Records the end of a failed attempt in the run's event stream, so a
-     * client can tell it from an attempt still in progress: after
-     * `agent_completed`, the workflow may still reject the agent's output.
+     * client can tell it from an attempt still in progress.
      * Best effort: the run's status and error message, written next, are
      * what decide the outcome.
      */

@@ -1,4 +1,3 @@
-import { inspect } from 'node:util';
 import { Logger } from '@nestjs/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -7,12 +6,13 @@ import type {
 } from '../../agent/agent-llm.service.js';
 import { AgentOrchestrationService } from '../../agent/agent-orchestration.service.js';
 import { AgentToolRegistry } from '../../agent/agent-tool-registry.service.js';
-import { TRANSFER_ASSESSMENT_TOOLS } from '../../agent/agent-tool-sets.js';
+import { CLUB_ANALYSIS_TOOLS } from '../../agent/agent-tool-sets.js';
 import { PlayerStatisticsTool } from '../../agent/tools/football/player-statistics.tool.js';
 import { SquadAnalysisTool } from '../../agent/tools/football/squad-analysis.tool.js';
 import { TeamTacticalProfileTool } from '../../agent/tools/football/team-tactical-profile.tool.js';
 import { TransferCandidateSearchTool } from '../../agent/tools/football/transfer-candidate-search.tool.js';
 import type { AgentEvent } from '../../agent/types/agent-event.type.js';
+import type { TransferCandidateCriteria } from '../recruitment/transfer-candidate.dto.js';
 import type {
   CandidateSearchEvidence,
   TransferCandidateRepository,
@@ -43,7 +43,12 @@ import { ClubCompetitiveContextService } from '../league-results/club-competitiv
 import type { LeagueResultsReadRepository } from '../league-results/league-results-read.repository.js';
 import { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
 import { storedLeague } from '../../../test/support/competitive-context.fixtures.js';
-import { feeEstimate } from '../../../test/support/recruitment-evidence.fixtures.js';
+import {
+  availabilityReport,
+  completedTransfer,
+  feeEstimate,
+  rivalry,
+} from '../../../test/support/recruitment-evidence.fixtures.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
 import { DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS } from './feasibility/transfer-feasibility.thresholds.js';
@@ -54,16 +59,24 @@ import {
   noRecruitmentEvidence,
   type RecruitmentEvidenceRecords,
 } from './recruitment-evidence/recruitment-evidence.types.js';
-import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
+import type { ReportFacts } from './narrative/recommendation-facts.js';
+import { RecommendationNarrativeService } from './narrative/recommendation-narrative.service.js';
+import type { NarrativeDraft } from './narrative/recommendation-narrative.validation.js';
+import {
+  SuitabilityScoringService,
+  type CandidateSuitability,
+} from './scoring/suitability-scoring.service.js';
+import { RecruitmentPoolService } from './selection/recruitment-pool.service.js';
 import type {
-  DraftCandidate,
+  DraftSquadNeed,
+  EvidenceReference,
   TransferAnalysisDraft,
 } from './transfer-analysis-draft.dto.js';
 import { TRANSFER_ANALYSIS_DRAFT_SCHEMA } from './transfer-analysis-draft.schema.js';
 import { InvalidTransferAnalysisDraftError } from './transfer-analysis-draft.validation.js';
 import type {
   TransferAnalysisRequest,
-  TransferRecommendation,
+  TransferAnalysisResult,
 } from './transfer-analysis.dto.js';
 import { TransferAnalysisFailedError } from './transfer-analysis.errors.js';
 import { AGENT_RUN_PROCESSING_LEASE_MS } from '../../agent/runs/agent-run.lease.js';
@@ -72,6 +85,7 @@ import {
   TRANSFER_ANALYSIS_LEASE_MARGIN_MS,
   toolCallBudget,
   validateExecutionLimits,
+  type TransferAnalysisExecutionLimits,
 } from './transfer-analysis.limits.js';
 import {
   TRANSFER_ANALYSIS_PROMPT_CACHE,
@@ -247,6 +261,8 @@ interface PoolPlayer {
   name: string;
   /** Provider position id of every start: 104 striker, 33 centre-back. */
   positionId: number;
+  /** Of each start, where they differ. */
+  positionIds?: number[];
   matches: number;
   rates: Record<string, number>;
   clubId: string;
@@ -288,16 +304,49 @@ const POOL: PoolPlayer[] = [
   player('p_tie_a', 'Tom Twin', { rates: { expectedGoals: 0.4 } }),
 ];
 
+const POSITION_IDS: Partial<Record<string, number>> = {
+  striker: 104,
+  centre_back: 33,
+};
+
+/** Selects, orders and limits as the real query does. */
 function searchEvidence(
-  leagueIds: string[] | null,
-  excludeClubId: string | null,
-  pool: PoolPlayer[],
+  {
+    leagueIds,
+    excludeClubId,
+    positions,
+    minMinutes,
+    sort,
+    limit,
+  }: TransferCandidateCriteria,
+  everyone: PoolPlayer[],
 ): CandidateSearchEvidence {
   const leagues = leagueIds ?? ['l_1', 'l_2'];
+  const [metric] = sort.metric.split('.');
+  const value = (item: PoolPlayer) =>
+    metric === 'minutesPlayed' ? item.matches * 90 : (item.rates[metric] ?? 1);
+  const eligible = everyone
+    .filter(
+      (item) =>
+        item.matches * 90 >= minMinutes &&
+        (leagueIds === null || leagueIds.includes(item.leagueId)) &&
+        (positions ?? ['striker']).some((position) =>
+          (item.positionIds ?? [item.positionId]).includes(
+            POSITION_IDS[position]!,
+          ),
+        ),
+    )
+    .toSorted(
+      (a, b) =>
+        value(b) - value(a) ||
+        b.matches - a.matches ||
+        (a.playerId < b.playerId ? -1 : 1),
+    );
+  const pool = eligible.slice(0, limit);
 
   return {
     search: {
-      totalEligible: pool.length,
+      totalEligible: eligible.length,
       excludedByClub: 0,
       excludedWithAmbiguousClubEvidence: 0,
       playersInScope: 200,
@@ -306,7 +355,7 @@ function searchEvidence(
         playerId: item.playerId,
         name: item.name,
         imageUrl: IMAGE,
-        sortValue: item.matches * 90,
+        sortValue: value(item),
         aggregate: aggregate(item.playerId, item.matches, item.rates),
       })),
     },
@@ -330,7 +379,7 @@ function searchEvidence(
       Array.from({ length: item.matches }, (_, i) => ({
         matchId: `${item.playerId}_${i}`,
         playerId: item.playerId,
-        positionId: item.positionId,
+        positionId: item.positionIds?.[i] ?? item.positionId,
         formation: '4-3-3',
         kickoffAt: day(i + 1),
       })),
@@ -363,17 +412,6 @@ const squad = (input: Record<string, unknown> = {}): Step => ({
   tool: 'get_squad_analysis',
   input: { clubId: HOME, season: SEASON, leagueId: HOME_LEAGUE, ...input },
 });
-const search = (input: Record<string, unknown> = {}): Step => ({
-  tool: 'search_transfer_candidates',
-  input: {
-    season: SEASON,
-    leagueIds: ['l_1', 'l_2'],
-    excludeClubId: HOME,
-    positions: ['striker'],
-    minMinutes: 90,
-    ...input,
-  },
-});
 const ownPlayer = (playerId: string): Step => ({
   tool: 'get_player_statistics',
   input: { playerId, season: SEASON, leagueId: HOME_LEAGUE, clubId: HOME },
@@ -388,33 +426,32 @@ const REQUEST: TransferAnalysisRequest = {
   positions: ['striker'],
 };
 
-function proposal(
-  playerId: string,
-  name: string,
-  overrides: Partial<DraftCandidate> = {},
-): DraftCandidate {
+function need(
+  position: DraftSquadNeed['position'],
+  overrides: Partial<DraftSquadNeed> = {},
+): DraftSquadNeed {
   return {
-    playerId,
-    role: {
-      position: 'striker',
-      description: 'A penalty-box striker to add goals.',
-    },
-    relevantMetrics: ['goals.total'],
-    explanation: `${name} offers high shot volume in the searched leagues.`,
-    strengths: [`${name} gets into scoring positions often.`],
-    risks: ['Output against stronger opposition is not observed.'],
-    uncertainties: ['A different league from the recruiting club.'],
+    position,
+    priority: 'high',
+    rationale: 'Few players started here.',
+    roleDescription: 'Leads the line.',
+    evidence: [
+      { kind: 'position_usage', position },
+      {
+        kind: 'team_metric',
+        metric: 'creation.chancesCreated',
+        measure: 'per_match',
+      },
+    ],
     ...overrides,
   };
 }
 
 function draft(
-  candidates: DraftCandidate[],
+  squadNeeds: DraftSquadNeed[] = [need('striker')],
   overrides: Partial<TransferAnalysisDraft> = {},
 ): TransferAnalysisDraft {
   return {
-    executiveSummary:
-      'Home FC rely on one striker; two alternatives stand out.',
     tacticalAssessment: {
       status: 'assessed',
       summary: 'A possession side that mostly lines up 4-3-3.',
@@ -436,23 +473,7 @@ function draft(
       ],
       limitations: [],
     },
-    squadNeeds: [
-      {
-        position: 'striker',
-        priority: 'high',
-        rationale: 'One player made every start up front.',
-        evidence: [
-          { kind: 'position_usage', position: 'striker' },
-          {
-            kind: 'team_metric',
-            metric: 'creation.chancesCreated',
-            measure: 'per_match',
-          },
-        ],
-      },
-    ],
-    candidates,
-    shortfallReason: null,
+    squadNeeds,
     missingEvidence: [],
     ...overrides,
   };
@@ -463,6 +484,10 @@ function setup(
     pool?: PoolPlayer[];
     structuredOutput?: boolean;
     promptCaching?: boolean;
+    poolLimit?: number;
+    /** The LLM's answer in the explanation phase, which is off without. */
+    narrative?: (request: AgentLlmRequest) => string;
+    limits?: Partial<TransferAnalysisExecutionLimits>;
     findLeagueResults?: LeagueResultsReadRepository['findLeagueResults'];
     evidence?: Partial<RecruitmentEvidenceRecords>;
     findEvidence?: RecruitmentEvidenceSource['findEvidence'];
@@ -505,13 +530,12 @@ function setup(
   };
   const candidateRepository = {
     search: vi.fn<TransferCandidateRepository['search']>(async ({ criteria }) =>
-      searchEvidence(
-        criteria.leagueIds,
-        criteria.excludeClubId,
-        options.pool ?? POOL,
-      ),
+      searchEvidence(criteria, options.pool ?? POOL),
     ),
   };
+  const candidates = new TransferCandidateService(
+    candidateRepository as unknown as TransferCandidateRepository,
+  );
   const registry = new AgentToolRegistry([
     new PlayerStatisticsTool(
       new PlayerStatisticsService(
@@ -528,11 +552,8 @@ function setup(
         tacticalRepository as unknown as TeamTacticalRepository,
       ),
     ),
-    new TransferCandidateSearchTool(
-      new TransferCandidateService(
-        candidateRepository as unknown as TransferCandidateRepository,
-      ),
-    ),
+    // Registered, as in the application, but not for this workflow.
+    new TransferCandidateSearchTool(candidates),
   ]);
   const requests: AgentLlmRequest[] = [];
   let script: Step[] = [];
@@ -542,7 +563,10 @@ function setup(
         ...request,
         messages: structuredClone(request.messages),
       });
-      const step = script.shift();
+      const step =
+        request.tools.length === 0
+          ? options.narrative?.(request)
+          : script.shift();
 
       if (step === undefined) {
         throw new Error('Script exhausted');
@@ -577,6 +601,11 @@ function setup(
   const scoring = new SuitabilityScoringService();
   const service = new TransferAnalysisService(
     agent,
+    {
+      unknownIds: async (clubIds) =>
+        clubIds.filter((clubId) => clubId.startsWith('c_unknown')),
+    },
+    new RecruitmentPoolService(candidates, options.poolLimit ?? 50),
     scoring,
     new LeagueStandingsEvidenceService(
       new ClubCompetitiveContextService({
@@ -586,10 +615,14 @@ function setup(
     new CompetitiveContextAssessmentService(),
     new RecruitmentEvidenceService({ findEvidence }),
     new TransferFeasibilityService(DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS),
-    DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
+    new RecommendationNarrativeService(agent, options.narrative !== undefined),
+    { ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS, ...options.limits },
     options.structuredOutput,
     options.promptCaching,
   );
+
+  /** Every event so far, also of an analysis that failed. */
+  const seen: AgentEvent[] = [];
 
   async function analyse(
     steps: Step[],
@@ -603,6 +636,7 @@ function setup(
     const events: AgentEvent[] = [];
     const output = await service.analyse(request, (event) => {
       events.push(event);
+      seen.push(event);
     });
 
     return { ...output, events };
@@ -610,6 +644,11 @@ function setup(
 
   return {
     analyse,
+    service,
+    seen,
+    load: (steps: Step[]) => {
+      script = steps;
+    },
     run,
     complete,
     requests,
@@ -636,1140 +675,547 @@ async function failure(promise: Promise<unknown>) {
 
 // --- Tests ---------------------------------------------------------------------
 
-describe('TransferAnalysisService', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
+const ids = (result: TransferAnalysisResult) =>
+  result.recommendations.map((item) => item.player.playerId);
+const codes = (result: TransferAnalysisResult) =>
+  result.shortfall?.causes?.map((cause) => cause.code);
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('club analysis phase', () => {
+  it('rejects an invalid request before running the agent', async () => {
+    const { analyse, run } = setup();
+
+    await expect(
+      analyse(CLUB_STEPS, draft(), { ...REQUEST, recommendationCount: 0 }),
+    ).rejects.toBeInstanceOf(InvalidTransferAnalysisRequestError);
+    expect(run).not.toHaveBeenCalled();
   });
 
-  describe('request and agent run', () => {
-    it('rejects an invalid request before running the agent', async () => {
-      const { analyse, run } = setup();
+  it('rejects excluded clubs that are not in the local catalogue, by name of the field', async () => {
+    const { analyse, run } = setup();
+    const error = await analyse(CLUB_STEPS, draft(), {
+      ...REQUEST,
+      recruitmentPolicy: {
+        excludedSellingClubIds: ['c_p_archer', 'c_unknown_1', 'c_unknown_2'],
+      },
+    }).catch((caught: unknown) => caught);
 
-      await expect(
-        analyse([], draft([]), { ...REQUEST, recommendationCount: 0 }),
-      ).rejects.toBeInstanceOf(InvalidTransferAnalysisRequestError);
-      expect(run).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(InvalidTransferAnalysisRequestError);
+    expect((error as InvalidTransferAnalysisRequestError).issues).toEqual([
+      'request.recruitmentPolicy.excludedSellingClubIds has clubs that are not in the local club data: c_unknown_1, c_unknown_2',
+    ]);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('gives the agent club tools only, and nothing about candidates or policy', async () => {
+    const { analyse, run, requests } = setup();
+
+    await analyse(CLUB_STEPS, draft(), {
+      ...REQUEST,
+      recruitmentPolicy: {
+        maxFeePerPlayerGbp: 12_345_678,
+        excludedSellingClubIds: ['c_p_archer'],
+      },
     });
 
-    it('runs the agent with the transfer prompt, tools and limits', async () => {
-      const { analyse, run, requests } = setup();
+    const [options] = run.mock.calls[0];
 
-      await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-        { ...REQUEST, recruitmentLeagueIds: ['l_2', 'l_1', 'l_2'] },
+    expect(options.allowedTools).toBe(CLUB_ANALYSIS_TOOLS);
+    expect(options).toMatchObject({
+      maxIterations: 16,
+      maxToolCalls: 15,
+      llmCallTimeoutMs: 120_000,
+    });
+    // The rest of the deadline is kept for the phases that follow.
+    expect(options.timeoutMs).toBeLessThanOrEqual(150_000);
+    expect(JSON.parse(options.userPrompt.split('\n\n')[0].slice(10))).toEqual({
+      clubId: HOME,
+      season: SEASON,
+      leagueId: HOME_LEAGUE,
+      positions: ['striker'],
+    });
+
+    for (const request of requests) {
+      expect(request.tools.map((tool) => tool.name)).not.toContain(
+        'search_transfer_candidates',
       );
+      expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
+      expect(request.promptCaching).toBe(TRANSFER_ANALYSIS_PROMPT_CACHE);
+    }
 
-      const [options] = run.mock.calls[0];
+    // Nobody in the pool, and no part of the policy, ever reaches the LLM.
+    const sent = JSON.stringify(requests);
 
-      expect(options.allowedTools).toBe(TRANSFER_ASSESSMENT_TOOLS);
-      expect(options.systemPrompt).toContain('transfer');
-      expect(options).toMatchObject(DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS);
-      // Normalised criteria as data, with the reachable tool budget.
-      expect(JSON.parse(options.userPrompt.split('\n\n')[0].slice(10))).toEqual(
+    for (const item of POOL.filter(({ playerId }) => playerId !== 'p_former')) {
+      expect(sent).not.toContain(item.playerId);
+      expect(sent).not.toContain(item.name);
+    }
+
+    expect(sent).not.toContain('12345678');
+  });
+
+  it('refuses a candidate search the agent tries anyway', async () => {
+    const { analyse, candidateRepository } = setup();
+    const { events } = await analyse(
+      [
+        ...CLUB_STEPS,
         {
-          clubId: HOME,
-          season: SEASON,
-          leagueId: HOME_LEAGUE,
-          recruitmentLeagueIds: ['l_2', 'l_1'],
-          recommendationCount: 2,
-          positions: ['striker'],
+          tool: 'search_transfer_candidates',
+          input: { season: SEASON, minMinutes: 0 },
         },
-      );
-      expect(options.userPrompt).toContain(
-        'Maximum candidates: 4 in total, across the requested position, reserves included.',
-      );
-      expect(options.userPrompt).toContain('Tool call budget: 23');
-      expect(new Set(requests[0].tools.map((tool) => tool.name))).toEqual(
-        new Set(TRANSFER_ASSESSMENT_TOOLS),
-      );
-      expect(requests[0]).toMatchObject({
-        maxOutputTokens: 16_000,
-        timeoutMs: 150_000,
-      });
+      ],
+      draft(),
+    );
+
+    expect(events.filter((event) => event.type === 'tool_failed')).toHaveLength(
+      1,
+    );
+    // The application's own search only.
+    expect(
+      candidateRepository.search.mock.calls.map(
+        ([{ criteria }]) => criteria.excludeClubId,
+      ),
+    ).toEqual([HOME]);
+  });
+
+  it('leaves out structured output and caching when they are turned off', async () => {
+    const { analyse, requests } = setup({
+      structuredOutput: false,
+      promptCaching: false,
     });
 
-    it('requests the draft schema as structured output on every LLM call', async () => {
-      const { analyse, run, requests } = setup();
+    await analyse(CLUB_STEPS, draft());
 
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('outputSchema');
+      expect(request).not.toHaveProperty('promptCaching');
+    }
+  });
 
-      expect(run.mock.calls[0][0].outputSchema).toBe(
-        TRANSFER_ANALYSIS_DRAFT_SCHEMA,
-      );
-      // Two club tools, one search, then the structured final answer.
-      expect(requests).toHaveLength(4);
+  it.each([
+    ['prose', 'Here is my analysis: strikers.'],
+    ['proposed candidates', { ...draft(), candidates: [] }],
+    ['a summary', { ...draft(), executiveSummary: 'Sign Alex Archer.' }],
+  ])('rejects %s without repairing it', async (_label, output) => {
+    const { analyse, complete, candidateRepository } = setup();
 
-      for (const request of requests) {
-        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
-        expect(new Set(request.tools.map((tool) => tool.name))).toEqual(
-          new Set(TRANSFER_ASSESSMENT_TOOLS),
-        );
-      }
-
-      // The structured draft is still verified, scored and ranked.
-      expect(result.recommendations.map((item) => item.rank)).toEqual([1, 2]);
-    });
-
-    it('sends no output schema when structured output is turned off', async () => {
-      const { analyse, run, requests } = setup({ structuredOutput: false });
-
-      await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(run.mock.calls[0][0]).not.toHaveProperty('outputSchema');
-
-      for (const request of requests) {
-        expect(request).not.toHaveProperty('outputSchema');
-      }
-    });
-
-    it('uses five-minute automatic prompt caching on every LLM call by default', async () => {
-      const { analyse, run, requests } = setup();
-
-      const { result, usage } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(run.mock.calls[0][0].promptCaching).toEqual({
-        type: 'automatic',
-        ttl: '5m',
-      });
-      expect(requests).toHaveLength(4);
-
-      for (const request of requests) {
-        expect(request.promptCaching).toBe(TRANSFER_ANALYSIS_PROMPT_CACHE);
-        // Structured output is unaffected.
-        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
-      }
-
-      // Each call resends the whole conversation so far.
-      expect(requests.map((request) => request.messages.length)).toEqual([
-        1, 3, 5, 7,
-      ]);
-      expect(result.recommendations.map((item) => item.rank)).toEqual([1, 2]);
-      expect(usage).toMatchObject({
-        llmCalls: 4,
-        inputTokens: 400,
-        uncachedInputTokens: 400,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0,
-        outputTokens: 40,
-      });
-    });
-
-    it('sends no prompt caching when it is turned off', async () => {
-      const { analyse, run, requests } = setup({ promptCaching: false });
-
-      await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(run.mock.calls[0][0]).not.toHaveProperty('promptCaching');
-
-      for (const request of requests) {
-        expect(request).not.toHaveProperty('promptCaching');
-        expect(request.outputSchema).toBe(TRANSFER_ANALYSIS_DRAFT_SCHEMA);
-      }
-    });
-
-    it('rejects a draft with unsupported fields if one still arrives', async () => {
-      const { analyse } = setup();
-      const output = draft([proposal('p_archer', 'Alex Archer')]);
-
-      (output.squadNeeds[0] as unknown as Record<string, unknown>).search = {
-        sort: 'goals.per90',
-      };
-
-      const error = await analyse([...CLUB_STEPS, search()], output).catch(
-        (caught: unknown) => caught,
-      );
-
-      expect(error).toBeInstanceOf(InvalidTransferAnalysisDraftError);
-      expect((error as InvalidTransferAnalysisDraftError).issues).toContain(
-        'squadNeeds[0] has unsupported fields: search',
-      );
-    });
-
-    it('rejects malformed model output without repairing it', async () => {
-      const { analyse, complete } = setup();
-
-      await expect(
-        analyse(CLUB_STEPS, 'Here is my analysis: strikers.'),
-      ).rejects.toBeInstanceOf(InvalidTransferAnalysisDraftError);
-      await expect(
-        // Sent as raw model text: the extra field makes it no valid draft.
-        analyse(
-          CLUB_STEPS,
-          JSON.stringify({
-            ...draft([]),
-            candidates: [{ ...proposal('p_archer', 'A'), score: 99 }],
-          }),
-        ),
-      ).rejects.toBeInstanceOf(InvalidTransferAnalysisDraftError);
-      // Two club calls and one answer per analysis, and nothing more.
-      expect(complete).toHaveBeenCalledTimes(6);
-    });
-
-    it('rejects tactical limitations given as strings, after the agent completed', async () => {
-      // The first live run: limitations in the shape of missingEvidence.
-      const { analyse, run } = setup();
-      const malformed = {
-        ...draft([], {
-          shortfallReason: 'Too few matches.',
-          missingEvidence: ['More matches of the club.'],
-        }),
-        tacticalAssessment: {
-          ...draft([]).tacticalAssessment,
-          limitations: ['Only two matches ingested', 'No pressing data'],
-        },
-      } as unknown as TransferAnalysisDraft;
-
-      const error = await analyse(CLUB_STEPS, malformed).catch(
-        (caught: unknown) => caught,
-      );
-
-      expect(error).toBeInstanceOf(InvalidTransferAnalysisDraftError);
-      expect((error as InvalidTransferAnalysisDraftError).issues).toEqual([
-        'tacticalAssessment.limitations[0] must be an object',
-        'tacticalAssessment.limitations[1] must be an object',
-      ]);
-
-      // The agent run itself succeeded: the workflow failed after it.
-      await expect(run.mock.results[0].value).resolves.toMatchObject({
-        response: JSON.stringify(malformed),
-      });
-    });
-
-    it('verifies tactical limitations given as evidence-backed observations', async () => {
-      const { analyse } = setup();
-      const limitation = {
-        statement: 'Creates few chances for a possession side.',
-        evidence: [
-          {
-            kind: 'team_metric' as const,
-            metric: 'creation.chancesCreated',
-            measure: 'per_match' as const,
-          },
-        ],
-      };
-      const { result } = await analyse(
+    await expect(
+      analyse(
         CLUB_STEPS,
-        draft([], {
-          tacticalAssessment: {
-            ...draft([]).tacticalAssessment,
-            limitations: [limitation],
-          },
-          squadNeeds: [],
-          executiveSummary: 'A possession side that creates little.',
-          shortfallReason: 'No search was justified.',
-          missingEvidence: ['Candidate searches for a need.'],
-        }),
+        typeof output === 'string' ? output : JSON.stringify(output),
+      ),
+    ).rejects.toBeInstanceOf(InvalidTransferAnalysisDraftError);
+    expect(complete).toHaveBeenCalledTimes(3);
+    expect(candidateRepository.search).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['club', tactical({ clubId: 'c_other' })],
+    ['league', tactical({ leagueId: 'l_other' })],
+    ['season', tactical({ season: '2025/2026' })],
+  ])('ignores a tactical profile of another %s', async (_scope, step) => {
+    const { analyse } = setup();
+    const error = await failure(analyse([step, squad()], draft()));
+
+    expect(error.code).toBe('unverifiable_output');
+    expect(error.issues[0]).toMatch(/get_team_tactical_profile/);
+  });
+
+  it.each([
+    [
+      'only unreported values',
+      { kind: 'team_metric', metric: 'creation.sca', measure: 'total' },
+      /no reported value/,
+    ],
+    [
+      'a formation never used',
+      { kind: 'formation', formation: '3-5-2' },
+      /was not observed/,
+    ],
+    [
+      'statistics never retrieved',
+      { kind: 'player_metric', playerId: 'p_own', metric: 'goals.per90' },
+      /not retrieved/,
+    ],
+    [
+      "a player outside the club's squad",
+      { kind: 'player_metric', playerId: 'p_archer', metric: 'minutesPlayed' },
+      /not in the club's observed squad/,
+    ],
+  ] as [string, EvidenceReference, RegExp][])(
+    'searches for no role that rests on %s',
+    async (_label, evidence, issue) => {
+      const { analyse, candidateRepository } = setup();
+      const error = await failure(
+        analyse(CLUB_STEPS, draft([need('striker', { evidence: [evidence] })])),
       );
 
-      expect(result.tacticalAssessment.limitations).toEqual([
-        {
-          statement: limitation.statement,
-          evidence: [
-            expect.objectContaining({
-              kind: 'team_metric',
-              metric: 'creation.chancesCreated',
-              measure: 'per_match',
-            }),
-          ],
-        },
-      ]);
+      expect(error.code).toBe('unverifiable_output');
+      expect(error.issues[0]).toMatch(issue);
+      expect(candidateRepository.search).not.toHaveBeenCalled();
+    },
+  );
+
+  it('fails, rather than reporting no need, when a tool failed', async () => {
+    const { analyse, playerRepository } = setup();
+
+    playerRepository.aggregate.mockRejectedValue(new Error('refused'));
+
+    const error = await failure(
+      analyse(
+        [...CLUB_STEPS, ownPlayer('p_own')],
+        draft([], { missingEvidence: ['Player statistics.'] }),
+      ),
+    );
+
+    expect(error).toMatchObject({
+      code: 'tool_failure',
+      issues: ['get_player_statistics failed'],
     });
+  });
 
-    it('completes an insufficient-evidence draft for a club with match data', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        CLUB_STEPS,
-        draft([], {
-          executiveSummary: 'Too few matches to judge the club.',
-          tacticalAssessment: {
-            status: 'insufficient_evidence',
-            summary: 'A handful of matches in a 4-3-3; not conclusive.',
-            characteristics: [],
-            limitations: [],
-          },
-          squadNeeds: [],
-          shortfallReason: 'No need could be identified from so few matches.',
-          missingEvidence: ['More matches of the club this season.'],
-        }),
-      );
-
-      expect(parseTransferAnalysisResult(result)).toEqual(result);
-      expect(result).toMatchObject({
-        outcome: 'insufficient_evidence',
+  it('reports an unknown club without searching for anybody', async () => {
+    const { analyse, candidateRepository, findEvidence, findLeagueResults } =
+      setup();
+    const { result } = await analyse(
+      [tactical({ clubId: 'c_unknown' })],
+      draft([], {
         tacticalAssessment: {
           status: 'insufficient_evidence',
+          summary: 'No matches.',
           characteristics: [],
           limitations: [],
         },
-        recommendations: [],
-        missingEvidence: ['More matches of the club this season.'],
-      });
-    });
-
-    it('propagates agent failures', async () => {
-      const { analyse } = setup();
-
-      await expect(analyse([], '')).rejects.toThrow();
-    });
-
-    it('forwards execution events without private evidence', async () => {
-      const { analyse } = setup();
-      const { result, events, usage } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(events.map((event) => event.type)).toEqual(
-        expect.arrayContaining(['tool_started', 'tool_completed']),
-      );
-      expect(
-        events.filter((event) => event.type === 'tool_completed'),
-      ).toHaveLength(3);
-      expect(usage).toMatchObject({ llmCalls: 4, toolCalls: 3 });
-
-      for (const exposed of [
-        JSON.stringify(events),
-        JSON.stringify(result),
-        inspect(result, { depth: null }),
-      ]) {
-        expect(exposed).not.toContain(IMAGE);
-      }
-    });
-  });
-
-  describe('assembly from verified evidence', () => {
-    it('builds a valid report from the original service results', async () => {
-      const { analyse, scoring } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_brook', 'Ben Brook'),
-          proposal('p_archer', 'Alex Archer'),
-        ]),
-      );
-
-      expect(parseTransferAnalysisResult(result)).toEqual(result);
-      expect(result.outcome).toBe('recommendations');
-      expect(result.shortfall).toBeNull();
-      // Ranked by score, not by the draft's order.
-      expect(result.recommendations.map((item) => item.player)).toEqual([
-        { playerId: 'p_archer', name: 'Alex Archer' },
-        { playerId: 'p_brook', name: 'Ben Brook' },
-      ]);
-
-      const [archer, brook] = result.recommendations;
-
-      expect(archer).toMatchObject({
-        rank: 1,
-        mostRecentObservedClub: {
-          status: 'observed',
-          club: { clubId: 'c_p_archer', name: 'Club c_p_archer' },
-          lastAppearanceDate: '2026-08-27',
-        },
-        league: { leagueId: 'l_1', name: 'League l_1' },
-        observedPositions: {
-          lineupStarts: 10,
-          primary: 'striker',
-          secondary: [],
-        },
-      });
-      expect(brook.league.leagueId).toBe('l_2');
-
-      // The scorer's own result for the original candidate, unrounded.
-      const original = scoring.score({
-        ...(await searchCandidate('p_archer')),
-        role: 'striker',
-      });
-
-      expect(original.status).toBe('scored');
-      expect(archer.suitability).toEqual(
-        original.status === 'scored' && original.suitability,
-      );
-      expect(statistic(archer, 'expectedGoals.per90')).toBe(XG_ARCHER);
-      // Required by the profile, though the draft named only goals.total.
-      expect(archer.statistics.map((item) => item.metric)).toEqual(
-        expect.arrayContaining([
-          'expectedGoals.per90',
-          'goals.per90',
-          'appearances',
-          'minutesPlayed',
-          'goals.total',
-        ]),
-      );
-      expect(statistic(archer, 'goals.total')).toBeCloseTo(5.5);
-
-      expect(result.tacticalAssessment.formations).toEqual([
-        { formation: '4-3-3', matches: 8, proportion: 8 / 12 },
-        { formation: '4-4-2', matches: 4, proportion: 4 / 12 },
-      ]);
-      expect(result.tacticalAssessment.characteristics[1].evidence).toEqual([
-        {
-          kind: 'team_metric',
-          metric: 'territory.possessionPct',
-          measure: 'value',
-          value: 54.3333333,
-          coverage: expect.objectContaining({ matchesWithData: MATCHES }),
-        },
-      ]);
-      expect(result.squadNeeds[0].evidence[0]).toEqual({
-        kind: 'position_usage',
-        position: 'striker',
-        totalStarts: MATCHES,
-        distinctPlayers: 1,
-        matchesWithStarter: MATCHES,
-        clubMatches: MATCHES,
-      });
-      expect(result.dataCoverage).toEqual({
-        targetClubMatches: MATCHES,
-        targetClubMatchesWithAdvancedStatistics: MATCHES,
-        targetClubMatchesWithLineups: MATCHES,
-        recruitmentMatches: 80,
-        candidatesConsidered: POOL.length,
-        earliestKickoffDate: '2026-08-01',
-        latestKickoffDate: '2026-08-28',
-      });
-      expect(result.limitations.map((item) => item.code)).toEqual([
-        'observed_performance_only',
-        'no_contract_wage_valuation_or_availability_data',
-        'ingested_matches_not_full_season',
-        // creation.sca is reported by none of the club's matches.
-        'partial_metric_coverage',
-        'provisional_position_mapping',
-        'heuristic_suitability_scores',
-        'feasibility_assessed_separately',
-      ]);
-    });
-
-    it("takes squad players' statistics from retrieved evidence only", async () => {
-      const { analyse } = setup();
-      const withPlayerMetric = draft(
-        [proposal('p_archer', 'Alex Archer'), proposal('p_brook', 'Ben Brook')],
-        {
-          squadNeeds: [
-            {
-              ...draft([]).squadNeeds[0],
-              evidence: [
-                {
-                  kind: 'player_metric',
-                  playerId: 'p_own',
-                  metric: 'goals.per90',
-                },
-              ],
-            },
-          ],
-        },
-      );
-
-      const error = await failure(
-        analyse([...CLUB_STEPS, search()], withPlayerMetric),
-      );
-
-      expect(error.code).toBe('unverifiable_output');
-      expect(error.issues[0]).toMatch(/not retrieved/);
-
-      const { result } = await analyse(
-        [...CLUB_STEPS, ownPlayer('p_own'), search()],
-        withPlayerMetric,
-      );
-
-      expect(result.squadNeeds[0].evidence).toEqual([
-        {
-          kind: 'player_metric',
-          playerId: 'p_own',
-          statistic: expect.objectContaining({
-            metric: 'goals.per90',
-            value: 0.1234567,
-          }),
-        },
-      ]);
-    });
-
-    it('breaks ties by confidence, minutes and then player id', async () => {
-      const { analyse } = setup();
-      const twins = [
-        proposal('p_tie_b', 'Toby Twin'),
-        proposal('p_tie_a', 'Tom Twin'),
-      ];
-      const first = await analyse([...CLUB_STEPS, search()], draft(twins));
-      const second = await analyse(
-        [...CLUB_STEPS, search()],
-        draft(twins.toReversed()),
-      );
-
-      for (const { result } of [first, second]) {
-        expect(
-          result.recommendations.map((item) => item.player.playerId),
-        ).toEqual(['p_tie_a', 'p_tie_b']);
-        expect(result.recommendations[0].suitability.score).toBe(
-          result.recommendations[1].suitability.score,
-        );
-      }
-    });
-  });
-
-  describe('scope verification', () => {
-    it.each([
-      ['club', tactical({ clubId: 'c_other' })],
-      ['league', tactical({ leagueId: 'l_other' })],
-      ['season', tactical({ season: '2025/2026' })],
-    ])('ignores a tactical profile of another %s', async (_scope, step) => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          [step, squad(), search()],
-          draft([
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_brook', 'Ben Brook'),
-          ]),
-        ),
-      );
-
-      expect(error.code).toBe('unverifiable_output');
-      expect(error.issues[0]).toMatch(/get_team_tactical_profile/);
-    });
-
-    it('accepts recruitment leagues in any order', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search({ leagueIds: ['l_2', 'l_1'] })],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(result.recommendations).toHaveLength(2);
-    });
-
-    it.each([
-      ['without the club exclusion', { excludeClubId: undefined }],
-      ['over other leagues', { leagueIds: ['l_1'] }],
-      ['in another season', { season: '2025/2026' }],
-    ])('does not use candidates from a search %s', async (_name, input) => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          [...CLUB_STEPS, search(input)],
-          draft([
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_brook', 'Ben Brook'),
-          ]),
-        ),
-      );
-
-      expect(error.code).toBe('unverifiable_output');
-      expect(error.issues).toEqual([
-        'no candidate search used the requested season, recruitment leagues and club exclusion',
-      ]);
-    });
-
-    it('uses the qualifying observation when searches differ in scope', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search({ leagueIds: ['l_1'] }), search()],
-        draft([
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(result.recommendations).toHaveLength(2);
-      // The narrower search is not counted, nor merged.
-      expect(result.dataCoverage.recruitmentMatches).toBe(80);
-    });
-
-    it('excludes a candidate whose same-scope observations conflict', async () => {
-      const { analyse, candidateRepository } = setup();
-      let calls = 0;
-
-      candidateRepository.search.mockImplementation(async ({ criteria }) => {
-        calls += 1;
-        const pool = POOL.map((item) =>
-          item.playerId === 'p_archer' && calls > 1
-            ? { ...item, matches: 11 }
-            : item,
-        );
-
-        return searchEvidence(criteria.leagueIds, criteria.excludeClubId, pool);
-      });
-
-      const { result } = await analyse(
-        [
-          ...CLUB_STEPS,
-          search(),
-          search({ positions: ['striker', 'left_wing'] }),
-        ],
-        draft([proposal('p_archer', 'Alex Archer')], {
-          shortfallReason: 'Only one striker stood out.',
-        }),
-      );
-
-      expect(result.outcome).toBe('insufficient_evidence');
-      expect(result.missingEvidence[0]).toMatch(
-        /Alex Archer: searches of the same scope returned conflicting evidence/,
-      );
-    });
-  });
-
-  describe('candidate verification', () => {
-    it('rejects the draft when it invents a candidate', async () => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          [...CLUB_STEPS, search()],
-          draft([
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_ghost', 'Gary Ghost'),
-          ]),
-        ),
-      );
-
-      expect(error).toMatchObject({
-        code: 'unverifiable_output',
-        issues: ['candidate p_ghost was not returned by any search'],
-      });
-    });
-
-    it.each([
-      ['an unobserved formation', { kind: 'formation', formation: '3-5-2' }],
-      [
-        'an unobserved position',
-        { kind: 'position_usage', position: 'unknown' },
-      ],
-      [
-        'a player outside the squad',
-        { kind: 'player_metric', playerId: 'p_archer', metric: 'appearances' },
-      ],
-    ])('rejects the draft when it cites %s', async (_name, reference) => {
-      const { analyse } = setup();
-      const base = draft([
-        proposal('p_archer', 'Alex Archer'),
-        proposal('p_brook', 'Ben Brook'),
-      ]);
-      const error = await failure(
-        analyse([...CLUB_STEPS, search()], {
-          ...base,
-          squadNeeds: [
-            {
-              ...base.squadNeeds[0],
-              evidence: [reference as never],
-            },
-          ],
-        }),
-      );
-
-      expect(error.code).toBe('unverifiable_output');
-      expect(error.issues[0]).toMatch(/^squadNeeds\[0\]\.evidence\[0\]: /);
-    });
-
-    it('rejects a claim that rests only on unreported values', async () => {
-      const { analyse } = setup();
-      const base = draft([
-        proposal('p_archer', 'Alex Archer'),
-        proposal('p_brook', 'Ben Brook'),
-      ]);
-      const error = await failure(
-        analyse([...CLUB_STEPS, search()], {
-          ...base,
-          squadNeeds: [
-            {
-              ...base.squadNeeds[0],
-              evidence: [
-                {
-                  kind: 'team_metric',
-                  metric: 'creation.sca',
-                  measure: 'total',
-                },
-              ],
-            },
-          ],
-        }),
-      );
-
-      expect(error.issues).toEqual([
-        'squadNeeds[0].evidence has no reported value to support the claim',
-      ]);
-    });
-
-    it("excludes a player observed in the recruiting club's squad", async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_former', 'Fred Former'),
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_brook', 'Ben Brook'),
-        ]),
-      );
-
-      expect(
-        result.recommendations.map((item) => item.player.playerId),
-      ).toEqual(['p_archer', 'p_brook']);
-    });
-
-    it('excludes a role without observed starts, using a reserve', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_dale', 'Dan Dale'),
-          proposal('p_archer', 'Alex Archer'),
-          proposal('p_cole', 'Carl Cole'),
-        ]),
-      );
-
-      expect(
-        result.recommendations.map((item) => item.player.playerId),
-      ).toEqual(['p_archer', 'p_cole']);
-      expect(result.shortfall).toBeNull();
-    });
-
-    it('excludes a candidate whose texts name another candidate', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft([
-          proposal('p_archer', 'Alex Archer', {
-            explanation: 'Better than Ben Brook in the air.',
-          }),
-          proposal('p_brook', 'Ben Brook'),
-          proposal('p_cole', 'Carl Cole'),
-        ]),
-      );
-
-      expect(
-        result.recommendations.map((item) => item.player.playerId),
-      ).toEqual(['p_brook', 'p_cole']);
-    });
-
-    it('rejects a summary that names a candidate not recommended', async () => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          [...CLUB_STEPS, search()],
-          draft(
-            [
-              proposal('p_archer', 'Alex Archer'),
-              proposal('p_ennis', 'Eli Ennis'),
-            ],
-            { executiveSummary: 'Eli Ennis is the standout option.' },
-          ),
-        ),
-      );
-
-      expect(error.issues).toEqual([
-        'executiveSummary names candidate p_ennis, who is not recommended',
-      ]);
-    });
-  });
-
-  describe('shortfalls', () => {
-    it('reports too little evidence as a shortfall, with reasons', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft(
-          [
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_ennis', 'Eli Ennis'),
-          ],
-          {
-            shortfallReason: 'Few strikers have enough minutes.',
-            executiveSummary: 'One striker stands out.',
-          },
-        ),
-        { ...REQUEST, recommendationCount: 3 },
-      );
-
-      expect(result.outcome).toBe('recommendations');
-      expect(result.shortfall).toEqual({
-        requested: 3,
-        provided: 1,
-        reason: expect.stringMatching(
-          /^Few strikers have enough minutes\. 1 of 2 proposed candidates did not pass verification or scoring\. Eli Ennis: /,
-        ),
-      });
-      expect(result.missingEvidence).toEqual([
-        expect.stringMatching(/^Eli Ennis: /),
-      ]);
-      expect(result.limitations.map((item) => item.code)).not.toContain(
-        'small_sample',
-      );
-    });
-
-    it('ignores a redundant shortfall reason when enough candidates are proposed and all pass', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft(
-          [
-            proposal('p_brook', 'Ben Brook'),
-            proposal('p_archer', 'Alex Archer'),
-          ],
-          { shortfallReason: 'Could not find a third option.' },
-        ),
-      );
-
-      expect(parseTransferAnalysisResult(result)).toEqual(result);
-      expect(result.recommendations).toHaveLength(2);
-      expect(result.shortfall).toBeNull();
-    });
-
-    it('derives the shortfall from exclusions, not a redundant draft reason', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [...CLUB_STEPS, search()],
-        draft(
-          [
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_ennis', 'Eli Ennis'),
-          ],
-          {
-            shortfallReason: 'Strikers are scarce this season.',
-            executiveSummary: 'One striker stands out.',
-          },
-        ),
-      );
-
-      expect(parseTransferAnalysisResult(result)).toEqual(result);
-      expect(
-        result.recommendations.map((item) => item.player.playerId),
-      ).toEqual(['p_archer']);
-      expect(result.shortfall).toEqual({
-        requested: 2,
-        provided: 1,
-        reason: expect.stringMatching(
-          /^1 of 2 proposed candidates did not pass verification or scoring\. Eli Ennis: /,
-        ),
-      });
-      expect(result.shortfall?.reason).not.toContain('scarce');
-    });
-
-    it('reports an unknown club as insufficient evidence', async () => {
-      const { analyse } = setup();
-      const { result } = await analyse(
-        [tactical({ clubId: 'c_unknown' })],
-        draft([], {
-          executiveSummary: 'The club is not in the data.',
-          tacticalAssessment: {
-            status: 'insufficient_evidence',
-            summary: 'No matches.',
-            characteristics: [],
-            limitations: [],
-          },
-          squadNeeds: [],
-          shortfallReason: 'The club could not be analysed.',
-          missingEvidence: ['Matches of the club.'],
-        }),
-        { ...REQUEST, clubId: 'c_unknown' },
-      );
-
-      expect(parseTransferAnalysisResult(result)).toEqual(result);
-      expect(result).toMatchObject({
-        outcome: 'insufficient_evidence',
-        recommendations: [],
-        shortfall: { requested: 2, provided: 0 },
         missingEvidence: ['Matches of the club.'],
-      });
-      expect(result.limitations).toContainEqual({
-        code: 'target_club_data_incomplete',
-        message: 'The club is not in the ingested data.',
-      });
-    });
-
-    it('fails, rather than reporting a shortfall, when a tool failed', async () => {
-      const { analyse, candidateRepository } = setup();
-
-      candidateRepository.search.mockRejectedValue(
-        new Error('connection refused'),
-      );
-
-      const error = await failure(
-        analyse(
-          [...CLUB_STEPS, search()],
-          draft([], {
-            shortfallReason: 'No candidates could be found.',
-            missingEvidence: ['Candidates.'],
-          }),
-        ),
-      );
-
-      expect(error).toMatchObject({
-        code: 'tool_failure',
-        issues: ['search_transfer_candidates failed'],
-      });
-    });
-
-    it('fails when the agent skipped the candidate search', async () => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          CLUB_STEPS,
-          draft([], {
-            shortfallReason: 'None found.',
-            missingEvidence: ['Candidates.'],
-          }),
-        ),
-      );
-
-      expect(error.code).toBe('unverifiable_output');
-    });
-
-    it('fails when the club evidence was never retrieved', async () => {
-      const { analyse } = setup();
-      const error = await failure(
-        analyse(
-          [squad(), search()],
-          draft([
-            proposal('p_archer', 'Alex Archer'),
-            proposal('p_brook', 'Ben Brook'),
-          ]),
-        ),
-      );
-
-      expect(error.issues).toEqual([
-        'get_team_tactical_profile was not retrieved for the requested club, season and league scope',
-      ]);
-    });
-  });
-});
-
-describe('competitive context of recommendations', () => {
-  const proposals = [
-    proposal('p_archer', 'Alex Archer'),
-    proposal('p_brook', 'Ben Brook'),
-    proposal('p_cole', 'Carl Cole'),
-  ];
-  const STEPS = [...CLUB_STEPS, search()];
-  const request = { ...REQUEST, recommendationCount: 3 };
-  const leagues: LeagueResultsReadRepository['findLeagueResults'] = async (
-    leagueId,
-  ) =>
-    leagueId === HOME_LEAGUE
-      ? storedLeague(HOME_LEAGUE, { [HOME]: 'WLLLL', c_p_archer: 'WWWWW' })
-      : leagueId === 'l_1'
-        ? storedLeague('l_1', { c_p_archer: 'WWWWW', c_p_cole: 'DDDDD' })
-        : null;
-
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('reads each distinct league once, after the agent, however many candidates share it', async () => {
-    const { analyse, findLeagueResults, requests } = setup({
-      findLeagueResults: leagues,
-    });
-    const { result } = await analyse(STEPS, draft(proposals), request);
-
-    expect(result.recommendations).toHaveLength(3);
-    // Archer and Cole share l_1; the recruiting club serves all three.
-    expect(findLeagueResults.mock.calls.toSorted()).toEqual([
-      ['l_1', SEASON],
-      ['l_2', SEASON],
-      [HOME_LEAGUE, SEASON],
-    ]);
-    expect(JSON.stringify(requests)).not.toContain('pointsPerGame');
-  });
-
-  it('reports each candidate club, and missing snapshots, in a valid result', async () => {
-    const { analyse } = setup({ findLeagueResults: leagues });
-    const { result } = await analyse(STEPS, draft(proposals), request);
-    const contexts = new Map(
-      result.recommendations.map((item) => [
-        item.player.playerId,
-        item.competitiveContext,
-      ]),
+      }),
+      { ...REQUEST, clubId: 'c_unknown' },
     );
 
     expect(parseTransferAnalysisResult(result)).toEqual(result);
-    expect(contexts.get('p_archer')).toMatchObject({
-      evidenceAvailability: 'complete',
-      targetClub: { club: { clubId: HOME, name: 'Home FC' } },
-      candidateClub: { standing: { pointsPerGame: 3 } },
-      comparison: { kind: 'cross_league' },
-      sportingBarrier: { status: 'not_assessed' },
+    expect(result).toMatchObject({
+      outcome: 'insufficient_evidence',
+      missingEvidence: ['Matches of the club.'],
+      recruitment: { roles: [], pool: { distinctPlayers: 0 } },
     });
-    expect(contexts.get('p_brook')).toMatchObject({
-      evidenceAvailability: 'partial',
-      candidateClub: { reason: 'no_stored_results' },
-      comparison: { kind: 'not_compared' },
-    });
-  });
-
-  it('compares a candidate from the same league', async () => {
-    const { analyse, findLeagueResults } = setup({
-      findLeagueResults: leagues,
-      pool: POOL.map((item) => ({ ...item, leagueId: HOME_LEAGUE })),
-    });
-    const { result } = await analyse(
-      [...CLUB_STEPS, search({ leagueIds: [HOME_LEAGUE] })],
-      draft([proposals[0]]),
-      {
-        ...REQUEST,
-        recruitmentLeagueIds: [HOME_LEAGUE],
-        recommendationCount: 1,
-      },
-    );
-
-    expect(findLeagueResults).toHaveBeenCalledTimes(1);
-    expect(result.recommendations[0].competitiveContext).toMatchObject({
-      comparison: { kind: 'same_league', performance: 'target_lower' },
-      sportingBarrier: { status: 'possible' },
-    });
-  });
-
-  it('chooses no club for a candidate with an ambiguous one', async () => {
-    const { analyse, candidateRepository, findLeagueResults } = setup({
-      findLeagueResults: leagues,
-    });
-
-    candidateRepository.search.mockImplementation(async ({ criteria }) => {
-      const evidence = searchEvidence(
-        criteria.leagueIds,
-        criteria.excludeClubId,
-        [POOL[0]],
-      );
-      const [appearance] = evidence.recentAppearances;
-
-      return {
-        ...evidence,
-        recentAppearances: [
-          appearance,
-          {
-            ...appearance,
-            matchId: 'other',
-            clubId: 'c_other',
-            clubName: 'Other',
-          },
-        ],
-      };
-    });
-
-    const { result } = await analyse(STEPS, draft([proposals[0]]), {
-      ...REQUEST,
-      recommendationCount: 1,
-    });
-
-    expect(parseTransferAnalysisResult(result)).toEqual(result);
-    expect(result.recommendations[0]).toMatchObject({
-      mostRecentObservedClub: { status: 'ambiguous' },
-      competitiveContext: {
-        candidateClub: { reason: 'ambiguous_club', club: null },
-        sportingBarrier: { status: 'not_assessed' },
-      },
-    });
-    expect(findLeagueResults.mock.calls).toEqual([[HOME_LEAGUE, SEASON]]);
-  });
-
-  it('changes nothing else in the result, whatever the standings are', async () => {
-    vi.spyOn(Logger.prototype, 'error').mockReturnValue();
-
-    const results = await Promise.all(
-      [
-        leagues,
-        undefined,
-        async () => {
-          throw new Error('connection refused');
-        },
-      ].map(async (findLeagueResults) => {
-        const { analyse } = setup({ findLeagueResults });
-
-        return (await analyse(STEPS, draft(proposals), request)).result;
-      }),
-    );
-    const [full, none, failed] = results.map((result) => ({
-      ...result,
-      recommendations: result.recommendations.map(
-        ({ competitiveContext: _context, feasibility, ...item }) => {
-          // The one feasibility signal that is about the standings.
-          const { sporting: _sporting, ...signals } = feasibility!.signals;
-
-          return { ...item, feasibility: { ...feasibility, signals } };
-        },
-      ),
-    }));
-
-    expect(none).toEqual(full);
-    expect(failed).toEqual(full);
-    expect(
-      results[2].recommendations[0].competitiveContext?.targetClub.reason,
-    ).toBe('lookup_failed');
-  });
-
-  it('reads no standings when there is nothing to recommend', async () => {
-    const { analyse, findLeagueResults } = setup({
-      findLeagueResults: leagues,
-    });
-
-    await analyse(
-      STEPS,
-      draft([], {
-        shortfallReason: 'None fits.',
-        missingEvidence: ['Suitable strikers.'],
-      }),
-    );
-
+    expect(codes(result)).toEqual(['no_club_evidence']);
+    expect(candidateRepository.search).not.toHaveBeenCalled();
+    expect(findEvidence).not.toHaveBeenCalled();
     expect(findLeagueResults).not.toHaveBeenCalled();
   });
+
+  it('reports a club without an identified need', async () => {
+    const { analyse } = setup();
+    const { result } = await analyse(
+      CLUB_STEPS,
+      draft([], { missingEvidence: ['More matches of the club.'] }),
+    );
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(codes(result)).toEqual(['no_identified_need']);
+  });
 });
 
-describe('feasibility of recommendations', () => {
-  const proposals = [
-    proposal('p_archer', 'Alex Archer'),
-    proposal('p_brook', 'Ben Brook'),
-    proposal('p_cole', 'Carl Cole'),
-  ];
-  const STEPS = [...CLUB_STEPS, search()];
-  const request = { ...REQUEST, recommendationCount: 3 };
-  const policy = {
-    maxFeePerPlayerGbp: 20_000_000,
-    excludedSellingClubIds: ['c_p_archer'],
-  };
-  const evidence = {
-    feeEstimates: [
-      feeEstimate({
-        recordId: 'fee-brook',
-        playerId: 'p_brook',
-        minGbp: 30_000_000,
-        maxGbp: 40_000_000,
-        asOfDate: '2026-11-01',
+describe('candidate selection phase', () => {
+  it('builds a valid report from the original service results', async () => {
+    const { analyse } = setup();
+    const { result } = await analyse(CLUB_STEPS, draft());
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(result.outcome).toBe('recommendations');
+    expect(result.shortfall).toBeNull();
+    expect(ids(result)).toEqual(['p_archer', 'p_tie_a']);
+
+    const [archer] = result.recommendations;
+
+    expect(archer).toMatchObject({
+      rank: 1,
+      mostRecentObservedClub: {
+        club: { clubId: 'c_p_archer', name: 'Club c_p_archer' },
+        lastAppearanceDate: '2026-08-27',
+      },
+      league: { leagueId: 'l_1', name: 'League l_1' },
+      role: { position: 'striker', description: 'Leads the line.' },
+      ranking: {
+        policyId: 'recruitment_priority_tiers',
+        policyVersion: '1.0.0',
+        tier: 'no_identified_barrier',
+      },
+    });
+    // The scorer's own statistics, unrounded.
+    expect(
+      archer.statistics.find((item) => item.metric === 'expectedGoals.per90')
+        ?.value,
+    ).toBe(XG_ARCHER);
+    expect(archer.suitability).toMatchObject({
+      profileId: 'striker',
+      profileVersion: '0.1.0',
+    });
+    expect(archer.suitability.breakdown).toHaveLength(7);
+
+    // 7 strikers: one of the club's own, one with too few matches.
+    expect(result.recruitment).toMatchObject({
+      budgetEnforcement: null,
+      poolLimitPerRole: 50,
+      minMinutes: 180,
+      roles: [
+        {
+          position: 'striker',
+          status: 'searched',
+          searchedBy: ['minutesPlayed'],
+          eligiblePlayers: 7,
+          pooledPlayers: 7,
+          truncated: false,
+          scoredPlayers: 5,
+        },
+      ],
+      pool: {
+        distinctPlayers: 7,
+        observedInOwnSquad: 1,
+        unscorable: 1,
+        scored: 5,
+        ranked: 5,
+        tiers: {
+          no_identified_barrier: 5,
+          needs_review: 0,
+          documented_adverse_signals: 0,
+        },
+      },
+    });
+    expect(result.dataCoverage).toMatchObject({
+      recruitmentMatches: 80,
+      candidatesConsidered: 7,
+    });
+    expect(result.limitations.map((item) => item.code)).not.toContain(
+      'candidate_pool_truncated',
+    );
+  });
+
+  it('searches with the requested scope, whatever the agent did', async () => {
+    const { analyse, candidateRepository } = setup();
+
+    await analyse(CLUB_STEPS, draft(), {
+      ...REQUEST,
+      recruitmentLeagueIds: ['l_2'],
+    });
+
+    expect(candidateRepository.search.mock.calls[0][0].criteria).toMatchObject({
+      season: SEASON,
+      leagueIds: ['l_2'],
+      positions: ['striker'],
+      excludeClubId: HOME,
+      minMinutes: 180,
+      limit: 50,
+    });
+  });
+
+  it("never recommends a player observed in the recruiting club's squad", async () => {
+    const { analyse } = setup();
+    const { result } = await analyse(CLUB_STEPS, draft(), {
+      ...REQUEST,
+      recommendationCount: 10,
+    });
+
+    expect(ids(result)).not.toContain('p_former');
+    expect(ids(result)).not.toContain('p_ennis');
+    expect(ids(result)).toHaveLength(5);
+  });
+
+  it('breaks ties by player id, whatever order the search returned', async () => {
+    const orders = [POOL, POOL.toReversed()];
+    const results = await Promise.all(
+      orders.map(async (pool) => {
+        const { analyse } = setup({ pool });
+
+        return (
+          await analyse(CLUB_STEPS, draft(), {
+            ...REQUEST,
+            recommendationCount: 5,
+          })
+        ).result;
       }),
-    ],
-  };
+    );
+
+    for (const result of results) {
+      expect(ids(result)).toEqual([
+        'p_archer',
+        'p_tie_a',
+        'p_tie_b',
+        'p_brook',
+        'p_cole',
+      ]);
+    }
+
+    const [, tieA, tieB] = results[0].recommendations;
+
+    expect(tieA.suitability.score).toBe(tieB.suitability.score);
+  });
+
+  it('recommends a high scorer beyond the most used players of a full pool', async () => {
+    // The best striker has the fewest minutes of 60 eligible ones, so neither
+    // a shortlist by minutes nor one the LLM made from it would show them.
+    const crowd = Array.from({ length: 60 }, (_, i) =>
+      player(`p_${String(i).padStart(3, '0')}`, `Crowd Player${i}`, {
+        matches: 12,
+        rates: { expectedGoals: 0.2, goals: 0.2 },
+      }),
+    );
+    const hidden = player('p_hidden', 'Hidden Gem', {
+      matches: 4,
+      rates: { expectedGoals: 0.7, goals: 0.8, duelsWon: 9 },
+    });
+    const { analyse, candidateRepository } = setup({
+      pool: [...crowd, hidden],
+    });
+    const { result } = await analyse(CLUB_STEPS, draft());
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(ids(result)[0]).toBe('p_hidden');
+    expect(candidateRepository.search).toHaveBeenCalledTimes(3);
+
+    // And the report says how far the pool reached.
+    expect(result.recruitment?.roles[0]).toMatchObject({
+      searchedBy: ['minutesPlayed', 'expectedGoals.per90', 'goals.per90'],
+      eligiblePlayers: 61,
+      pooledPlayers: 50,
+      truncated: true,
+    });
+    expect(result.recruitment?.scope).toMatch(
+      /not every player.*a higher-scoring player may be outside them/,
+    );
+    expect(
+      result.limitations.find(
+        (item) => item.code === 'candidate_pool_truncated',
+      )?.message,
+    ).toContain('50 of 61 eligible players were considered for striker.');
+  });
+
+  it('keeps to a configured smaller pool', async () => {
+    const { analyse } = setup({ poolLimit: 3 });
+    const { result } = await analyse(CLUB_STEPS, draft());
+
+    expect(result.recruitment).toMatchObject({
+      poolLimitPerRole: 3,
+      roles: [{ pooledPlayers: 3, truncated: true }],
+      pool: { distinctPlayers: 3 },
+    });
+  });
+
+  it('scores a player for each role, and lists them once for the best', async () => {
+    const versatile = player('p_multi', 'Milo Multi', {
+      positionIds: [33, 33, 33, 33, 33, 33, 104, 104, 104, 104],
+      rates: { expectedGoals: 0.6, goals: 0.7, duelsWon: 8, aerialsWon: 3 },
+    });
+    const { analyse, scoring } = setup({ pool: [...POOL, versatile] });
+    const score = vi.spyOn(scoring, 'score');
+    const { result } = await analyse(
+      CLUB_STEPS,
+      draft([need('centre_back'), need('striker')]),
+      { ...REQUEST, positions: null, recommendationCount: 10 },
+    );
+    const scores = new Map(
+      score.mock.calls
+        .map(([input], index) => ({
+          input,
+          outcome: score.mock.results[index].value as CandidateSuitability,
+        }))
+        .filter(
+          ({ input }) =>
+            (input as unknown as { playerId: string }).playerId === 'p_multi',
+        )
+        .map(({ input, outcome }) => [
+          input.role,
+          outcome.status === 'scored' ? outcome.suitability.score : null,
+        ]),
+    );
+    const listed = result.recommendations.filter(
+      (item) => item.player.playerId === 'p_multi',
+    );
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect([...scores.keys()].toSorted()).toEqual(['centre_back', 'striker']);
+    expect(listed).toHaveLength(1);
+    expect(listed[0].suitability.score).toBe(
+      Math.max(...[...scores.values()].map((value) => value!)),
+    );
+    expect(scores.get(listed[0].role.position)).toBe(
+      listed[0].suitability.score,
+    );
+    // Found by both searches, counted once. One list across both roles.
+    expect(result.recruitment?.pool.distinctPlayers).toBe(9);
+    expect(
+      new Set(result.recommendations.map((item) => item.role.position)),
+    ).toEqual(new Set(['centre_back', 'striker']));
+  });
+
+  it('reports a goalkeeper need as one that cannot be scored', async () => {
+    const { analyse, candidateRepository } = setup();
+    const { result } = await analyse(
+      CLUB_STEPS,
+      draft([need('goalkeeper', { evidence: draft().squadNeeds[0].evidence })]),
+      { ...REQUEST, positions: null },
+    );
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(candidateRepository.search).not.toHaveBeenCalled();
+    expect(codes(result)).toEqual(['unsupported_position']);
+    expect(result.recruitment?.roles).toEqual([
+      expect.objectContaining({
+        position: 'goalkeeper',
+        status: 'unsupported',
+        reason: expect.stringContaining('goalkeep'),
+      }),
+    ]);
+  });
+
+  it('returns fewer players rather than padding the list', async () => {
+    const { analyse } = setup({ pool: [POOL[0], POOL[4]] });
+    const { result } = await analyse(CLUB_STEPS, draft(), {
+      ...REQUEST,
+      recommendationCount: 3,
+    });
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(ids(result)).toEqual(['p_archer']);
+    expect(result.shortfall).toMatchObject({ requested: 3, provided: 1 });
+    expect(codes(result)).toEqual([
+      'few_candidates_found',
+      'insufficient_football_evidence',
+    ]);
+    expect(result.missingEvidence.join(' ')).toContain('suitability score');
+  });
+
+  it('fails when the data changes between searches', async () => {
+    const { analyse, candidateRepository } = setup({ poolLimit: 3 });
+    const original = candidateRepository.search.getMockImplementation()!;
+    let calls = 0;
+
+    candidateRepository.search.mockImplementation(async (input) => {
+      const evidence = await original(input);
+
+      return calls++ === 0
+        ? evidence
+        : {
+            ...evidence,
+            leagueCoverage: evidence.leagueCoverage.map((league) => ({
+              ...league,
+              matches: league.matches + 1,
+            })),
+          };
+    });
+
+    const error = await failure(analyse(CLUB_STEPS, draft()));
+
+    expect(error.code).toBe('inconsistent_evidence');
+  });
+});
+
+describe('assessment of the full pool', () => {
+  const request = { ...REQUEST, recommendationCount: 1 };
 
   beforeEach(() => {
-    vi.restoreAllMocks();
     vi.useFakeTimers({
       now: new Date('2026-12-01T10:00:00Z'),
       toFake: ['Date'],
@@ -1780,228 +1226,686 @@ describe('feasibility of recommendations', () => {
     vi.useRealTimers();
   });
 
-  it('flags what the policy would exclude without changing selection, ranking or the agent run', async () => {
-    const plain = setup();
-    const restricted = setup({ evidence });
-    const before = await plain.analyse(STEPS, draft(proposals), request);
-    const after = await restricted.analyse(STEPS, draft(proposals), {
-      ...request,
-      recruitmentPolicy: policy,
-    });
-    const withoutFeasibility = (items: TransferRecommendation[]) =>
-      items.map(({ feasibility: _feasibility, ...item }) => item);
+  it('reads all standings and evidence once, for everybody who may be ranked', async () => {
+    const { analyse, findEvidence, findLeagueResults } = setup();
+    const { result } = await analyse(CLUB_STEPS, draft(), request);
 
-    expect(withoutFeasibility(after.result.recommendations)).toEqual(
-      withoutFeasibility(before.result.recommendations),
-    );
-    // Not even the prompt differs: the LLM is told nothing of the policy.
-    expect(restricted.requests).toEqual(plain.requests);
-
-    expect(parseTransferAnalysisResult(after.result)).toEqual(after.result);
-    expect(after.result.criteria.recruitmentPolicy).toEqual(policy);
-    expect(
-      after.result.recommendations.map((item) => [
-        item.player.playerId,
-        item.feasibility?.policy.status,
-        item.feasibility?.policy.flags.map((flag) => flag.code),
-      ]),
-    ).toEqual([
-      [
-        'p_archer',
-        'would_be_excluded',
-        ['excluded_selling_club', 'fee_cap_not_checked'],
-      ],
-      ['p_brook', 'needs_review', ['fee_estimate_above_cap']],
-      ['p_cole', 'needs_review', ['fee_cap_not_checked']],
+    expect(result.recommendations).toHaveLength(1);
+    expect(findEvidence).toHaveBeenCalledTimes(1);
+    expect(findEvidence.mock.calls[0][0].playerIds.toSorted()).toEqual([
+      'p_archer',
+      'p_brook',
+      'p_cole',
+      'p_tie_a',
+      'p_tie_b',
+    ]);
+    expect(findLeagueResults.mock.calls.toSorted()).toEqual([
+      ['l_1', SEASON],
+      ['l_2', SEASON],
+      [HOME_LEAGUE, SEASON],
     ]);
   });
 
-  it('says that the summary is no feasibility assessment, and names who would be excluded', async () => {
-    const { analyse } = setup({ evidence });
-    const { result } = await analyse(STEPS, draft(proposals), {
+  it('ranks a documented adverse signal below lower scores, leaving the score alone', async () => {
+    const plain = await setup().analyse(CLUB_STEPS, draft(), {
       ...request,
-      recruitmentPolicy: policy,
+      recommendationCount: 5,
     });
-    const message = (code: string) =>
-      result.limitations.find((item) => item.code === code)?.message;
-
-    expect(message('feasibility_assessed_separately')).toContain(
-      'are not a feasibility assessment',
-    );
-    expect(message('feasibility_assessed_separately')).toContain(
-      'It would exclude: Alex Archer. It needs review for: Ben Brook, Carl Cole.',
-    );
-    // No longer true that no valuation data at all is held.
-    expect(
-      message('no_contract_wage_valuation_or_availability_data'),
-    ).toContain('separately recorded sources');
-  });
-
-  it('assesses a request without a policy, with everything unknown by default', async () => {
-    const { analyse } = setup();
-    const { result } = await analyse(STEPS, draft(proposals), request);
+    const { result } = await setup({
+      evidence: {
+        rivalries: [rivalry({ clubIds: [HOME, 'c_p_archer'] })],
+        completedTransfers: [completedTransfer({ playerId: 'p_tie_a' })],
+        availabilityReports: [
+          availabilityReport({
+            playerId: 'p_tie_b',
+            availability: 'reported_unavailable',
+          }),
+        ],
+      },
+    }).analyse(CLUB_STEPS, draft(), { ...request, recommendationCount: 5 });
+    const scoresOf = (value: TransferAnalysisResult) =>
+      new Map(
+        value.recommendations.map((item) => [
+          item.player.playerId,
+          item.suitability,
+        ]),
+      );
 
     expect(parseTransferAnalysisResult(result)).toEqual(result);
-    expect(result.criteria).not.toHaveProperty('recruitmentPolicy');
-
-    for (const { feasibility } of result.recommendations) {
-      expect(feasibility).toMatchObject({
-        assessedOn: '2026-12-01',
-        policy: { status: 'no_policy', flags: [] },
-        fee: {
-          status: 'unknown',
-          reason: 'no_fee_cap_requested',
-          estimatedRangeGbp: null,
-        },
-        signals: {
-          rivalry: { status: 'unknown', reason: 'no_evidence' },
-          recentTransfer: { status: 'unknown', reason: 'no_evidence' },
-          availability: { status: 'unknown', reason: 'no_evidence' },
-          reputation: { status: 'unknown', reason: 'no_evidence' },
-        },
-      });
-    }
-
-    expect(
-      result.limitations.find(
-        (item) =>
-          item.code === 'no_contract_wage_valuation_or_availability_data',
-      )?.message,
-    ).toMatch(/^No contract, wage/);
-  });
-
-  it('reads the evidence of all proposed players and clubs in one lookup', async () => {
-    const { analyse, findEvidence } = setup();
-
-    await analyse(STEPS, draft(proposals), request);
-
-    expect(findEvidence.mock.calls).toEqual([
-      [
-        {
-          playerIds: ['p_archer', 'p_brook', 'p_cole'],
-          clubIds: [HOME, 'c_p_archer', 'c_p_brook', 'c_p_cole'],
-        },
-      ],
+    expect(ids(result)).toEqual([
+      'p_brook',
+      'p_cole',
+      'p_archer',
+      'p_tie_a',
+      'p_tie_b',
     ]);
+    expect(
+      result.recommendations.map((item) => item.ranking?.reasons[0].code),
+    ).toEqual([
+      'no_adverse_signal_identified',
+      'no_adverse_signal_identified',
+      'documented_rivalry',
+      'recent_transfer',
+      'reported_unavailable',
+    ]);
+    expect(scoresOf(result)).toEqual(scoresOf(plain.result));
   });
 
-  it('completes with a technical gap when the evidence cannot be read', async () => {
-    vi.spyOn(Logger.prototype, 'error').mockReturnValue();
-
+  it('ranks a material sporting step down last', async () => {
     const { analyse } = setup({
-      findEvidence: async () => {
-        throw new Error('disk failure');
+      pool: POOL.map((item) => ({ ...item, leagueId: HOME_LEAGUE })),
+      findLeagueResults: async () =>
+        storedLeague(HOME_LEAGUE, { [HOME]: 'WLLLL', c_p_archer: 'WWWWW' }),
+    });
+    const { result } = await analyse(CLUB_STEPS, draft(), {
+      ...request,
+      recruitmentLeagueIds: [HOME_LEAGUE],
+      recommendationCount: 5,
+    });
+
+    expect(ids(result).at(-1)).toBe('p_archer');
+    expect(result.recommendations.at(-1)?.ranking).toMatchObject({
+      tier: 'documented_adverse_signals',
+      reasons: [{ code: 'material_sporting_step_down' }],
+    });
+  });
+
+  it('always leaves out a player last observed at an excluded club', async () => {
+    const { analyse } = setup();
+    const { result } = await analyse(CLUB_STEPS, draft(), {
+      ...request,
+      recruitmentPolicy: { excludedSellingClubIds: ['c_p_archer'] },
+    });
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(ids(result)).toEqual(['p_tie_a']);
+    expect(result.recruitment).toMatchObject({
+      budgetEnforcement: null,
+      pool: { scored: 5, excludedSellingClub: 1, ranked: 4 },
+    });
+    expect(JSON.stringify(result.recommendations)).not.toContain('p_archer');
+  });
+
+  describe('with a maximum fee', () => {
+    const evidence = {
+      feeEstimates: [
+        // Archer wholly above, Brook within, Cole overlapping; twins unknown.
+        ['p_archer', 30_000_000, 40_000_000],
+        ['p_brook', 5_000_000, 10_000_000],
+        ['p_cole', 15_000_000, 25_000_000],
+      ].map(([playerId, minGbp, maxGbp]) =>
+        feeEstimate({
+          recordId: `fee-${playerId}`,
+          playerId: playerId as string,
+          minGbp: minGbp as number,
+          maxGbp: maxGbp as number,
+        }),
+      ),
+    };
+    const capped = (
+      budgetEnforcement?: 'advisory' | 'strict',
+    ): TransferAnalysisRequest => ({
+      ...request,
+      recommendationCount: 5,
+      recruitmentPolicy: {
+        maxFeePerPlayerGbp: 20_000_000,
+        ...(budgetEnforcement && { budgetEnforcement }),
       },
     });
-    const { result } = await analyse(STEPS, draft(proposals), {
+
+    it.each([undefined, 'advisory' as const])(
+      'orders by the estimates and excludes nobody when enforcement is %s',
+      async (mode) => {
+        const { result } = await setup({ evidence }).analyse(
+          CLUB_STEPS,
+          draft(),
+          capped(mode),
+        );
+
+        expect(parseTransferAnalysisResult(result)).toEqual(result);
+        expect(
+          result.recommendations.map((item) => [
+            item.player.playerId,
+            item.ranking?.tier,
+            item.ranking?.reasons.map((reason) => reason.code),
+          ]),
+        ).toEqual([
+          [
+            'p_brook',
+            'no_identified_barrier',
+            ['no_adverse_signal_identified', 'fee_estimate_within_cap'],
+          ],
+          [
+            'p_tie_a',
+            'needs_review',
+            ['fee_unknown', 'no_adverse_signal_identified'],
+          ],
+          [
+            'p_tie_b',
+            'needs_review',
+            ['fee_unknown', 'no_adverse_signal_identified'],
+          ],
+          [
+            'p_cole',
+            'needs_review',
+            ['fee_estimate_overlaps_cap', 'no_adverse_signal_identified'],
+          ],
+          [
+            'p_archer',
+            'documented_adverse_signals',
+            ['fee_estimate_above_cap'],
+          ],
+        ]);
+        expect(result.recruitment?.budgetEnforcement).toBe('advisory');
+        // The same criteria as were stored before enforcement existed.
+        expect(result.criteria.recruitmentPolicy).toEqual({
+          maxFeePerPlayerGbp: 20_000_000,
+          excludedSellingClubIds: [],
+        });
+      },
+    );
+
+    it('excludes only the estimate wholly above the cap when strict', async () => {
+      const { result } = await setup({ evidence }).analyse(
+        CLUB_STEPS,
+        draft(),
+        capped('strict'),
+      );
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(ids(result)).toEqual(['p_brook', 'p_tie_a', 'p_tie_b', 'p_cole']);
+      expect(result.recruitment).toMatchObject({
+        budgetEnforcement: 'strict',
+        pool: { excludedAboveFeeCap: 1, ranked: 4 },
+      });
+      expect(codes(result)).toContain('policy_exclusion');
+    });
+
+    it.each([
+      ['conflicting', { source: 'Other Source', minGbp: 60e6, maxGbp: 70e6 }],
+      ['stale', null],
+    ])('does not exclude on %s estimates when strict', async (label, other) => {
+      const archer = feeEstimate({
+        playerId: 'p_archer',
+        minGbp: 30e6,
+        maxGbp: 40e6,
+        ...(label === 'stale' && { asOfDate: '2020-01-01' }),
+      });
+      const { result } = await setup({
+        evidence: {
+          feeEstimates: [
+            archer,
+            ...(other
+              ? [feeEstimate({ ...archer, ...other, recordId: 'fee-2' })]
+              : []),
+          ],
+        },
+      }).analyse(CLUB_STEPS, draft(), capped('strict'));
+
+      expect(ids(result)).toContain('p_archer');
+      expect(result.recruitment?.pool.excludedAboveFeeCap).toBe(0);
+    });
+
+    it('does not report a policy exclusion as missing football evidence', async () => {
+      const { result } = await setup({
+        pool: [POOL[0]],
+        evidence,
+      }).analyse(CLUB_STEPS, draft(), {
+        ...capped('strict'),
+        recommendationCount: 1,
+      });
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(result).toMatchObject({
+        outcome: 'insufficient_evidence',
+        missingEvidence: [],
+        shortfall: { requested: 1, provided: 0 },
+      });
+      expect(codes(result)).toEqual(['policy_exclusion']);
+      expect(result.executiveSummary).toContain('excluded by policy');
+    });
+  });
+
+  it('completes when the evidence cannot be read, without counting it against anybody', async () => {
+    vi.spyOn(Logger.prototype, 'error').mockReturnValue();
+
+    const fail = async () => {
+      throw new Error('disk failure');
+    };
+    const { result } = await setup({
+      findEvidence: fail,
+      findLeagueResults: fail,
+    }).analyse(CLUB_STEPS, draft(), {
       ...request,
-      recruitmentPolicy: policy,
+      recruitmentPolicy: { excludedSellingClubIds: ['c_p_archer'] },
     });
 
     expect(parseTransferAnalysisResult(result)).toEqual(result);
-    expect(result.recommendations[0].feasibility).toMatchObject({
-      // The exclusion needs no recorded evidence.
-      policy: { status: 'would_be_excluded' },
-      fee: { status: 'unknown', reason: 'lookup_failed' },
-      signals: { availability: { reason: 'lookup_failed' } },
+    // The exclusion needs no recorded evidence.
+    expect(ids(result)).toEqual(['p_tie_a']);
+    expect(result.recommendations[0]).toMatchObject({
+      ranking: { tier: 'no_identified_barrier' },
+      feasibility: { signals: { rivalry: { reason: 'lookup_failed' } } },
     });
     expect(JSON.stringify(result)).not.toContain('disk failure');
   });
+});
 
-  it('reads no evidence when nothing is proposed', async () => {
-    const { analyse, findEvidence } = setup();
-    const { result } = await analyse(
-      STEPS,
-      draft([], {
-        shortfallReason: 'None fits.',
-        missingEvidence: ['Suitable strikers.'],
+describe('explanation phase', () => {
+  /** A valid narrative for whatever facts the LLM was sent. */
+  const narrate = (
+    request: AgentLlmRequest,
+    edit: (draft: NarrativeDraft, facts: ReportFacts) => void = () => {},
+  ): string => {
+    const facts = factsOf(request);
+    const output: NarrativeDraft = {
+      executiveSummary: {
+        text: 'The final list answers the need up front.',
+        evidence: ['report.selection'],
+      },
+      players: facts.players.map((item) => {
+        const prefix = item.facts[0].ref.split('.')[0];
+
+        return {
+          playerId: item.playerId,
+          explanation: {
+            text: `${item.name} fits the role.`,
+            evidence: [`${prefix}.score`],
+          },
+          strengths: [
+            { text: 'Shoots often.', evidence: [`${prefix}.sample`] },
+          ],
+          risks: item.concerns.map((ref) => ({
+            text: 'A documented concern.',
+            evidence: [ref],
+          })),
+          uncertainties: [],
+        };
       }),
-      { ...request, recruitmentPolicy: policy },
-    );
+    };
 
-    expect(findEvidence).not.toHaveBeenCalled();
-    expect(result.limitations.map((item) => item.code)).not.toContain(
-      'feasibility_assessed_separately',
+    edit(output, facts);
+
+    return JSON.stringify(output);
+  };
+  const factsOf = (request: AgentLlmRequest) =>
+    JSON.parse(
+      (request.messages[0].content as string).slice('Facts:\n'.length),
+    ) as ReportFacts;
+
+  beforeEach(() => {
+    vi.spyOn(Logger.prototype, 'warn').mockReturnValue();
+  });
+
+  it('uses checked LLM texts, and changes nothing else', async () => {
+    const plain = await setup().analyse(CLUB_STEPS, draft());
+    const { analyse, requests } = setup({ narrative: narrate });
+    const { result, usage } = await analyse(CLUB_STEPS, draft());
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(result.recruitment?.narrative).toEqual({
+      source: 'llm',
+      fallbackReason: null,
+    });
+    expect(result.recommendations[0].explanation).toBe(
+      'Alex Archer fits the role.',
     );
+    expect(untold(result)).toEqual(untold(plain.result));
+
+    // One call, without tools, about the final players only.
+    const [last] = requests.slice(-1);
+
+    expect(requests).toHaveLength(4);
+    expect(last.tools).toEqual([]);
+    expect(factsOf(last).players.map((item) => item.playerId)).toEqual(
+      ids(result),
+    );
+    expect(JSON.stringify(last)).not.toMatch(/p_brook|Ben Brook|p_cole/);
+    // Tokens of both agent runs.
+    expect(usage).toMatchObject({
+      llmCalls: 4,
+      toolCalls: 2,
+      inputTokens: 400,
+      outputTokens: 40,
+    });
+  });
+
+  const untold = (result: TransferAnalysisResult) => ({
+    ...result,
+    executiveSummary: '',
+    recruitment: { ...result.recruitment, narrative: null },
+    recommendations: result.recommendations.map((item) => ({
+      ...item,
+      explanation: '',
+      strengths: [],
+      risks: [],
+      uncertainties: [],
+    })),
+  });
+
+  it.each<[string, (draft: NarrativeDraft, facts: ReportFacts) => void]>([
+    ['another order', (output) => output.players.reverse()],
+    ['a missing player', (output) => output.players.pop()],
+    [
+      'an added player',
+      (output) =>
+        output.players.push({ ...output.players[0], playerId: 'p_brook' }),
+    ],
+    [
+      'a changed score',
+      (output) => {
+        output.players[0].explanation.text = 'Scores 99.9 of 100.';
+      },
+    ],
+    [
+      'an unknown reference',
+      (output) => {
+        output.players[0].explanation.evidence = ['r1.made_up'];
+      },
+    ],
+    [
+      "another player's facts",
+      (output) => {
+        output.players[0].explanation.evidence = ['r2.score'];
+      },
+    ],
+    [
+      'a player who was not selected',
+      (output) => {
+        output.executiveSummary.text = 'Ben Brook would be better.';
+      },
+    ],
+    [
+      'an unsupported feasibility claim',
+      (output) => {
+        output.players[0].explanation.text = 'Affordable and willing to join.';
+      },
+    ],
+    [
+      'an extra field',
+      (output) => Object.assign(output.players[0], { score: 99 }),
+    ],
+  ])('discards every LLM text over %s', async (_label, edit) => {
+    const { analyse } = setup({
+      narrative: (request) => narrate(request, edit),
+    });
+    const plain = await setup().analyse(CLUB_STEPS, draft());
+    const { result, usage } = await analyse(CLUB_STEPS, draft());
+
+    expect(result.recruitment?.narrative).toEqual({
+      source: 'application',
+      fallbackReason: 'invalid',
+    });
+    expect(result.executiveSummary).toBe(plain.result.executiveSummary);
+    expect(result.recommendations).toEqual(plain.result.recommendations);
+    // What was spent is still counted.
+    expect(usage.llmCalls).toBe(4);
+  });
+
+  it('discards texts that leave out a documented concern', async () => {
+    const { result } = await setup({
+      evidence: { rivalries: [rivalry({ clubIds: [HOME, 'c_p_archer'] })] },
+      pool: [POOL[0]],
+      narrative: (request) =>
+        narrate(request, (output) => {
+          output.players[0].risks = [];
+        }),
+    }).analyse(CLUB_STEPS, draft(), { ...REQUEST, recommendationCount: 1 });
+
+    expect(result.recruitment?.narrative.fallbackReason).toBe('invalid');
+    expect(result.recommendations[0].risks[0]).toMatch(/rival/i);
+  });
+
+  it('keeps the finished list when the LLM fails, without a failure event', async () => {
+    const { result, events, usage } = await setup({
+      narrative: () => {
+        throw new Error('overloaded');
+      },
+    }).analyse(CLUB_STEPS, draft());
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(ids(result)).toEqual(['p_archer', 'p_tie_a']);
+    expect(result.recruitment?.narrative.fallbackReason).toBe('unavailable');
+    expect(events.map((event) => event.type)).not.toContain('agent_failed');
+    expect(events.at(-1)?.type).toBe('agent_completed');
+    expect(usage.llmCalls).toBe(4);
+  });
+
+  it('starts no call without recommendations', async () => {
+    const { analyse, requests } = setup({ narrative: narrate, pool: [] });
+    const { result } = await analyse(CLUB_STEPS, draft());
+
+    expect(requests).toHaveLength(3);
+    expect(result.recruitment?.narrative.fallbackReason).toBe(
+      'nothing_recommended',
+    );
+    expect(codes(result)).toEqual(['few_candidates_found']);
+  });
+
+  it('explains the list itself from evidence, naming missing evidence as unknown', async () => {
+    const { result } = await setup().analyse(CLUB_STEPS, draft());
+    const [archer] = result.recommendations;
+
+    expect(archer.explanation).toContain(
+      `Alex Archer is ranked 1 with a suitability score of ${archer.suitability.score} of 100`,
+    );
+    expect(archer.explanation).toContain(
+      'That does not establish that a transfer could be made.',
+    );
+    expect(archer.strengths.length).toBeGreaterThan(0);
+    expect(result.executiveSummary).toContain('1. Alex Archer, striker');
+  });
+});
+
+describe('events, deadline and failures', () => {
+  it('describes the actual workflow, completed only once it is', async () => {
+    const { events, usage } = await setup({
+      narrative: () => 'not a narrative',
+    }).analyse(CLUB_STEPS, draft());
+    const outline = events
+      .filter((event) => /^(agent|phase|llm_call_started)/.test(event.type))
+      .map((event) =>
+        'phase' in event
+          ? `${event.type}:${event.phase}`
+          : 'iteration' in event
+            ? `${event.type}:${event.iteration}`
+            : event.type,
+      );
+
+    expect(outline).toEqual([
+      'agent_started',
+      'phase_started:club_analysis',
+      'llm_call_started:1',
+      'llm_call_started:2',
+      'llm_call_started:3',
+      'phase_completed:club_analysis',
+      'phase_started:candidate_selection',
+      'phase_completed:candidate_selection',
+      'phase_started:explanation',
+      // Numbered on, though it is a run of its own.
+      'llm_call_started:4',
+      'phase_completed:explanation',
+      'agent_completed',
+    ]);
+    expect(events.at(-1)).toMatchObject({ durationMs: usage.durationMs });
+    // Nobody but the recommended, and no private evidence, is in the events.
+    expect(JSON.stringify(events)).not.toContain(IMAGE);
+  });
+
+  it('reports one failure when a later phase fails, and no completion', async () => {
+    const { analyse, candidateRepository, seen } = setup();
+
+    candidateRepository.search.mockRejectedValue(new Error('db secret'));
+
+    await expect(analyse(CLUB_STEPS, draft())).rejects.toThrow('db secret');
+
+    const types = seen.map((event) => event.type);
+
+    expect(types.filter((type) => type === 'agent_failed')).toHaveLength(1);
+    expect(types).not.toContain('agent_completed');
+    expect(JSON.stringify(seen)).not.toContain('db secret');
+  });
+
+  it('reports one failure when the agent fails', async () => {
+    const { analyse, seen } = setup();
+
+    await expect(analyse([], '')).rejects.toThrow();
+    expect(seen.filter((event) => event.type === 'agent_failed')).toHaveLength(
+      1,
+    );
+  });
+
+  it('ends the workflow when an event of the explanation cannot be stored', async () => {
+    vi.spyOn(Logger.prototype, 'warn').mockReturnValue();
+
+    const { service, load } = setup({ narrative: () => 'unused' });
+    let phase = '';
+
+    load([...CLUB_STEPS, JSON.stringify(draft())]);
+
+    await expect(
+      service.analyse(REQUEST, (event) => {
+        if (event.type === 'phase_started') {
+          phase = event.phase;
+        }
+
+        if (phase === 'explanation' && event.type === 'llm_call_started') {
+          throw new Error('lease lost');
+        }
+      }),
+    ).rejects.toThrow('lease lost');
+  });
+
+  it('stops selecting at the deadline of the whole workflow', async () => {
+    const { analyse, candidateRepository, seen } = setup({
+      limits: { timeoutMs: 400, reservedMs: 200, llmCallTimeoutMs: 100 },
+    });
+
+    candidateRepository.search.mockImplementation(() => new Promise(() => {}));
+
+    const error = await failure(analyse(CLUB_STEPS, draft()));
+
+    expect(error.code).toBe('deadline_exceeded');
+    expect(seen.at(-1)).toMatchObject({
+      type: 'agent_failed',
+      error: expect.stringContaining('ran out of time'),
+    });
+  });
+
+  it('explains the list itself when too little time is left', async () => {
+    const { analyse, requests } = setup({
+      narrative: () => 'unused',
+      limits: { timeoutMs: 16_000, reservedMs: 6_000, llmCallTimeoutMs: 5_000 },
+    });
+    const { result } = await analyse(CLUB_STEPS, draft());
+
+    expect(requests).toHaveLength(3);
+    expect(result.recruitment?.narrative.fallbackReason).toBe('no_time_left');
+  });
+});
+
+describe('validation of how a list was selected', () => {
+  type Edit = (result: TransferAnalysisResult) => void;
+
+  it.each<[string, Edit, RegExp]>([
+    [
+      'another order than the policy gives',
+      ({ recommendations }) => {
+        recommendations.reverse();
+        recommendations.forEach((item, index) => {
+          item.rank = index + 1;
+        });
+      },
+      /belongs above the one ranked before it/,
+    ],
+    [
+      'a tier the evidence does not support',
+      ({ recommendations }) => {
+        recommendations[0].ranking!.tier = 'documented_adverse_signals';
+      },
+      /ranking\.tier must be "no_identified_barrier"/,
+    ],
+    [
+      'an invented reason',
+      ({ recommendations }) => {
+        recommendations[0].ranking!.reasons = [
+          { code: 'documented_rivalry', statement: 'Rivals.' },
+        ];
+      },
+      /ranking\.reasons codes must be/,
+    ],
+    [
+      'a hidden truncation',
+      ({ recruitment }) => {
+        recruitment!.roles[0].eligiblePlayers = 500;
+      },
+      /truncated must say whether/,
+    ],
+    [
+      'counts that do not add up',
+      ({ recruitment }) => {
+        recruitment!.pool.unscorable = 0;
+      },
+      /distinctPlayers does not add up/,
+    ],
+    [
+      'fewer players than were ranked and requested',
+      ({ recommendations }) => {
+        recommendations.pop();
+      },
+      /the number of recommendations must be 2/,
+    ],
+    [
+      'an exclusion over a fee without strict enforcement',
+      ({ recruitment }) => {
+        recruitment!.pool.excludedAboveFeeCap = 1;
+        recruitment!.pool.ranked = 4;
+        recruitment!.pool.tiers.no_identified_barrier = 4;
+      },
+      /needs strict budget enforcement/,
+    ],
+    [
+      'a recommendation without its ranking',
+      ({ recommendations }) => {
+        delete recommendations[0].ranking;
+      },
+      /ranking/,
+    ],
+  ])('rejects %s', async (_label, edit, issue) => {
+    const { result } = await setup().analyse(CLUB_STEPS, draft());
+    const tampered = structuredClone(result);
+
+    edit(tampered);
+
+    expect(() => parseTransferAnalysisResult(tampered)).toThrow(issue);
   });
 });
 
 describe('transfer analysis execution limits', () => {
+  const LIMITS = DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS;
+
   it('budgets the tool calls the iterations allow', () => {
-    expect(toolCallBudget(DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS)).toBe(23);
+    expect(toolCallBudget(LIMITS)).toBe(15);
     expect(toolCallBudget({ maxIterations: 16, maxToolCalls: 40 })).toBe(15);
   });
 
-  it('rejects limits that are not positive integers', () => {
-    expect(() =>
-      validateExecutionLimits({
-        ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
-        timeoutMs: 0,
-      }),
-    ).toThrow(/timeoutMs/);
-  });
-
   it('keeps the run and a safety margin within the processing lease', () => {
-    const limits = DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS;
-
-    expect(() => validateExecutionLimits(limits)).not.toThrow();
+    expect(() => validateExecutionLimits(LIMITS)).not.toThrow();
     expect(
-      limits.timeoutMs + TRANSFER_ANALYSIS_LEASE_MARGIN_MS,
+      LIMITS.timeoutMs + TRANSFER_ANALYSIS_LEASE_MARGIN_MS,
     ).toBeLessThanOrEqual(AGENT_RUN_PROCESSING_LEASE_MS);
-    expect(() =>
-      validateExecutionLimits({
-        ...limits,
-        timeoutMs: AGENT_RUN_PROCESSING_LEASE_MS,
-      }),
-    ).toThrow(/processing lease/);
   });
 
-  it('rejects a per-call timeout longer than the whole run', () => {
-    expect(() =>
-      validateExecutionLimits({
-        ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS,
-        llmCallTimeoutMs: 300_000,
-      }),
-    ).toThrow(/llmCallTimeoutMs/);
-  });
-
-  it('refuses unsafe limits when the service is constructed', () => {
-    expect(
-      () =>
-        new TransferAnalysisService(
-          { run: vi.fn() },
-          new SuitabilityScoringService(),
-          { gather: vi.fn() },
-          new CompetitiveContextAssessmentService(),
-          { gather: vi.fn() },
-          { assess: vi.fn() },
-          { ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS, timeoutMs: 600_000 },
-        ),
-    ).toThrow(/processing lease/);
+  it.each([
+    [{ timeoutMs: 0 }, /timeoutMs/],
+    [{ timeoutMs: AGENT_RUN_PROCESSING_LEASE_MS }, /processing lease/],
+    [{ reservedMs: LIMITS.timeoutMs }, /reservedMs/],
+    [{ llmCallTimeoutMs: 180_000 }, /llmCallTimeoutMs/],
+  ])('rejects %j', (overrides, message) => {
+    expect(() => validateExecutionLimits({ ...LIMITS, ...overrides })).toThrow(
+      message,
+    );
+    // Also when the service is constructed.
+    expect(() => setup({ limits: overrides })).toThrow(message);
   });
 });
-
-// --- Helpers -------------------------------------------------------------------
-
-async function searchCandidate(playerId: string) {
-  const service = new TransferCandidateService({
-    search: async () => searchEvidence(['l_1', 'l_2'], HOME, POOL),
-  } as unknown as TransferCandidateRepository);
-  const { candidates } = await service.searchCandidates({
-    season: SEASON,
-    leagueIds: ['l_1', 'l_2'],
-    excludeClubId: HOME,
-    positions: ['striker'],
-    minMinutes: 90,
-  });
-
-  return candidates.find((item) => item.playerId === playerId)!;
-}
-
-function statistic(
-  recommendation: { statistics: { metric: string; value: number | null }[] },
-  metric: string,
-) {
-  return recommendation.statistics.find((item) => item.metric === metric)
-    ?.value;
-}

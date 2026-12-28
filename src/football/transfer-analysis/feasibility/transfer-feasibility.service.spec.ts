@@ -66,6 +66,7 @@ function assess(
     result,
     {
       policy: input.policy,
+      ranked: true,
       targetClubId: input.targetClub.clubId,
       playerId: input.player.playerId,
       observedClub: input.observedClub,
@@ -84,7 +85,7 @@ describe('TransferFeasibilityService', () => {
     it('is a hard restriction for the most recent observed club', () => {
       expect(assess({ policy: excluding('c_seller') }).policy).toMatchObject({
         status: 'would_be_excluded',
-        appliedToSelection: false,
+        appliedToSelection: true,
         flags: [
           {
             code: 'excluded_selling_club',

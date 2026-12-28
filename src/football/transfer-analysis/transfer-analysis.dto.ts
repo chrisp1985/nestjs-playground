@@ -1,5 +1,11 @@
 import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
 import type { TransferFeasibilityAssessment } from './feasibility/transfer-feasibility.dto.js';
+import type {
+  BudgetEnforcement,
+  RecommendationRanking,
+  RecruitmentSelectionSummary,
+  ShortfallCause,
+} from './selection/recruitment-selection.dto.js';
 import type { ObservedClub } from '../recruitment/transfer-candidate.dto.js';
 import type {
   ObservedPosition,
@@ -13,7 +19,7 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
  * Contracts of the football transfer analysis workflow: what a caller asks
  * for, and the structured result the workflow returns.
  *
- * The result is assembled from the four read-only football tools (player
+ * The result is assembled from the read-only football services (player
  * statistics, squad analysis, team tactical profile, transfer candidate
  * search) and, for each recommendation's competitive context, from stored
  * league results. All of that is OBSERVED evidence from locally ingested
@@ -35,8 +41,8 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
 /**
  * What the caller wants to allow: a scenario for this analysis, not a club's
  * verified budget or known stance. It is checked against the evidence for
- * each recommendation (see TransferRecommendation.feasibility), and does not
- * influence which players are recommended.
+ * every player who could be recommended, before any is selected (see
+ * selection/recruitment-ranking.policy.ts).
  */
 export interface RecruitmentPolicyRequest {
   /**
@@ -45,8 +51,16 @@ export interface RecruitmentPolicyRequest {
    * transfer budget: recommendations are never added up against it.
    */
   maxFeePerPlayerGbp?: number | null;
-  /** Clubs not to buy from; omitted, null or empty for none. */
+  /**
+   * Clubs not to buy from; omitted, null or empty for none. Each must be in
+   * the local club data.
+   */
   excludedSellingClubIds?: string[] | null;
+  /**
+   * What the maximum fee does; omitted or null for `advisory`. `strict` needs
+   * a maximum fee.
+   */
+  budgetEnforcement?: BudgetEnforcement | null;
 }
 
 /** A validated policy, which restricts something. */
@@ -55,6 +69,11 @@ export interface RecruitmentPolicy {
   maxFeePerPlayerGbp: number | null;
   /** Trimmed and deduplicated; empty for none. */
   excludedSellingClubIds: string[];
+  /**
+   * Set only when strict, so that an advisory policy is the same as one
+   * stored before enforcement could be chosen.
+   */
+  budgetEnforcement?: 'strict';
 }
 
 /**
@@ -361,25 +380,31 @@ export interface TransferRecommendation {
   risks: string[];
   uncertainties: string[];
   /**
-   * The clubs' calculated league standings. Informative only: it plays no
-   * part in `suitability` or `rank`. Set on every new recommendation; absent
-   * from results stored before it was introduced.
+   * The clubs' calculated league standings. No part of `suitability`; a
+   * material step down lowers the ranking tier. Absent from results stored
+   * before it was introduced.
    */
   competitiveContext?: RecommendationCompetitiveContext;
   /**
    * The requested recruitment policy and the recorded evidence about this
-   * transfer, assessed by the application. Informative only, like the
-   * competitive context: a player the policy would exclude is still listed.
-   * Absent from results stored before it was introduced.
+   * transfer, assessed by the application. No part of `suitability`. Absent
+   * from results stored before it was introduced.
    */
   feasibility?: TransferFeasibilityAssessment;
+  /**
+   * The tier the player was ranked in, and why. Absent from results stored
+   * before tiers existed, which are in score order whatever the policy.
+   */
+  ranking?: RecommendationRanking;
 }
 
 // --- Result ------------------------------------------------------------------
 
 /**
  * - recommendations: at least one candidate is justified by the evidence.
- * - insufficient_evidence: the evidence justifies no recommendation.
+ * - insufficient_evidence: no recommendation is made. Usually the evidence
+ *   justifies none; `shortfall.causes` says so when the requested policy
+ *   excluded every scored player instead.
  */
 export const TRANSFER_ANALYSIS_OUTCOMES = [
   'recommendations',
@@ -394,6 +419,11 @@ export interface RecommendationShortfall {
   requested: number;
   provided: number;
   reason: string;
+  /**
+   * What the reason consists of, so that players excluded by policy can be
+   * told from players without enough evidence. Absent from older results.
+   */
+  causes?: ShortfallCause[];
 }
 
 export interface TransferAnalysisCoverage {
@@ -403,7 +433,7 @@ export interface TransferAnalysisCoverage {
   targetClubMatchesWithLineups: number;
   /** Ingested matches in the season and recruitment leagues. */
   recruitmentMatches: number;
-  /** Distinct candidates returned by candidate searches and considered. */
+  /** Distinct players retrieved by candidate searches and considered. */
   candidatesConsidered: number;
   /** UTC kick-off dates, YYYY-MM-DD; null without matches. */
   earliestKickoffDate: string | null;
@@ -422,6 +452,7 @@ export const TRANSFER_ANALYSIS_LIMITATION_CODES = [
   'recruitment_data_incomplete',
   'heuristic_suitability_scores',
   'feasibility_assessed_separately',
+  'candidate_pool_truncated',
 ] as const;
 
 export type TransferAnalysisLimitationCode =
@@ -443,8 +474,8 @@ export interface TransferAnalysisResult {
   /** The request the result answers. */
   criteria: TransferAnalysisCriteria;
   /**
-   * Written by the LLM, which sees neither the recruitment policy nor any
-   * feasibility evidence. It is not a feasibility assessment.
+   * About the final list; `recruitment.narrative` says who wrote it. In older
+   * results it was written by the LLM before any candidate was scored.
    */
   executiveSummary: string;
   tacticalAssessment: TacticalAssessment;
@@ -454,9 +485,17 @@ export interface TransferAnalysisResult {
   recommendations: TransferRecommendation[];
   /** Required exactly when fewer recommendations than requested are returned. */
   shortfall: RecommendationShortfall | null;
-  /** Evidence that was needed but not available; required when insufficient. */
+  /**
+   * Evidence that was needed but not available. Required without
+   * recommendations, unless policy excluded the players.
+   */
   missingEvidence: string[];
   dataCoverage: TransferAnalysisCoverage;
   /** Includes every STANDING_TRANSFER_ANALYSIS_LIMITATIONS code. */
   limitations: TransferAnalysisLimitation[];
+  /**
+   * How the list was selected, from how many players. Absent from results
+   * stored when the LLM still proposed the candidates.
+   */
+  recruitment?: RecruitmentSelectionSummary;
 }

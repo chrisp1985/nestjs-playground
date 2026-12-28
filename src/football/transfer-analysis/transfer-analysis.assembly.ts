@@ -1,184 +1,200 @@
-import type {
-  ObservedClub,
-  TransferCandidate,
-  TransferCandidateSearchResult,
-} from '../recruitment/transfer-candidate.dto.js';
+import type { SearchDataCoverage } from '../recruitment/transfer-candidate.dto.js';
 import { SMALL_SAMPLE_MATCHES } from '../recruitment/transfer-candidate.service.js';
 import type { ObservedPosition } from '../squad/position-mapping.js';
-import type { CompetitiveContextAssessmentService } from './competitive-context/competitive-context-assessment.service.js';
-import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
+import type { TransferFeasibilityAssessment } from './feasibility/transfer-feasibility.dto.js';
+import type { Narrative } from './narrative/recommendation-narrative.validation.js';
 import {
-  candidateClubScope,
-  targetClubScope,
-} from './competitive-context/competitive-context.scope.js';
-import type { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
-import type { RecruitmentEvidence } from './recruitment-evidence/recruitment-evidence.service.js';
-import type { LeagueStandingsEvidence } from './competitive-context/league-standings-evidence.service.js';
-import type { PolicyStatus } from './feasibility/transfer-feasibility.dto.js';
-import { readPerformanceStatistic } from './performance-statistics.js';
-import { scoringProfileFor } from './scoring/suitability-profiles.js';
+  applicationSummary,
+  applicationTexts,
+  positionLabel,
+  type NarrativeSubject,
+  type RankedRecommendation,
+} from './narrative/recommendation-facts.js';
+import type { RecruitmentPool } from './selection/recruitment-pool.service.js';
+import { RECRUITMENT_RANKING_POLICY } from './selection/recruitment-ranking.policy.js';
+import {
+  RANKING_TIERS,
+  type NarrativeFallbackReason,
+  type RankingReason,
+  type RankingReasonCode,
+  type RankingTier,
+  type RecruitmentRoleCoverage,
+  type RecruitmentSelectionSummary,
+  type ShortfallCause,
+} from './selection/recruitment-selection.dto.js';
+import {
+  budgetEnforcement,
+  type PlayerSelection,
+  type PoolEvaluation,
+  type RankedPlayer,
+} from './selection/recruitment-selection.js';
 import type {
-  ScoredCandidate,
-  SuitabilityScoringService,
-} from './scoring/suitability-scoring.service.js';
-import type {
-  DraftCandidate,
   DraftObservation,
   TransferAnalysisDraft,
 } from './transfer-analysis-draft.dto.js';
-import {
-  CONFIDENCE_LEVELS,
-  type PerformanceStatistic,
-  type TransferAnalysisCoverage,
-  type TransferAnalysisCriteria,
-  type TransferAnalysisLimitation,
-  type TransferAnalysisResult,
-  type TransferRecommendation,
+import type {
+  TransferAnalysisCoverage,
+  TransferAnalysisCriteria,
+  TransferAnalysisLimitation,
+  TransferAnalysisResult,
 } from './transfer-analysis.dto.js';
 import { TransferAnalysisFailedError } from './transfer-analysis.errors.js';
 import {
-  allSearches,
-  collectClubEvidence,
-  mentionsName,
-  qualifyingSearches,
   resolveReferences,
-  unexpectedFailures,
-  verifyCandidate,
-  type AgentRunEvidence,
-  type CandidateExclusion,
   type ClubEvidence,
 } from './transfer-analysis.evidence.js';
-import { TRANSFER_ANALYSIS_LIMITS } from './transfer-analysis.validation.js';
+import { TRANSFER_ANALYSIS_LIMITS } from './transfer-analysis.validation-primitives.js';
 
 /*
- * Builds a TransferAnalysisResult from a validated draft and the evidence of
- * the run that produced it. Pure and deterministic. The draft contributes
- * judgement and prose; every figure, name, score and count comes from the
- * original service results or is calculated here. League standings and
- * recruitment evidence are read by the caller beforehand.
+ * Builds a TransferAnalysisResult from the verified club analysis and the
+ * application's selection. Pure and deterministic. The LLM contributed the
+ * tactical judgement and the needs; every player, figure, score, rank and
+ * count comes from the football services or is calculated here.
  *
  * The caller validates the result with parseTransferAnalysisResult.
  */
 
-export interface AssemblyInput {
+export type VerifiedAnalysis = Pick<
+  TransferAnalysisResult,
+  'tacticalAssessment' | 'squadNeeds'
+>;
+
+export interface ReportInput {
   criteria: TransferAnalysisCriteria;
-  draft: TransferAnalysisDraft;
-  run: AgentRunEvidence;
-  scoring: Pick<SuitabilityScoringService, 'score'>;
-  /** Standings of the leagues given by competitiveContextLeagueIds. */
-  standings: LeagueStandingsEvidence;
-  competitiveContext: Pick<CompetitiveContextAssessmentService, 'assess'>;
-  /** About the players and clubs given by recruitmentEvidenceQuery. */
-  recruitmentEvidence: RecruitmentEvidence;
-  feasibility: Pick<TransferFeasibilityService, 'assess'>;
+  /** Evidence gaps reported by the club analysis. */
+  reportedGaps: readonly string[];
+  club: ClubEvidence;
+  analysis: VerifiedAnalysis;
+  pool: RecruitmentPool;
+  evaluation: PoolEvaluation;
+  selection: PlayerSelection;
 }
 
-/** A proposal that was verified and scored. */
-export interface EligibleCandidate {
-  proposal: DraftCandidate;
-  candidate: TransferCandidate;
-  scored: ScoredCandidate;
+/** A report that is final but for its texts. */
+export interface UnexplainedReport extends Omit<
+  TransferAnalysisResult,
+  'executiveSummary' | 'recommendations' | 'recruitment'
+> {
+  recommendations: RankedRecommendation[];
+  recruitment: Omit<RecruitmentSelectionSummary, 'narrative'>;
 }
 
-export function assembleTransferAnalysis({
-  criteria,
-  draft,
-  run,
-  scoring,
-  standings,
-  competitiveContext,
-  recruitmentEvidence,
-  feasibility,
-}: AssemblyInput): TransferAnalysisResult {
-  const club = collectClubEvidence(criteria, run);
-  const searches = qualifyingSearches(criteria, run);
-  const { tacticalAssessment, squadNeeds } = verifyAnalysis(draft, club);
-  const { eligible, excluded } = evaluateCandidates(
-    draft,
-    criteria,
-    club,
-    run,
-    scoring,
-  );
-  const selected = eligible
-    .toSorted(compareCandidates)
-    .slice(0, criteria.recommendationCount);
-
-  if (selected.length < criteria.recommendationCount) {
-    checkShortfallIsGenuine(draft, club, searches, selected, excluded, run);
-  }
-
-  checkSummary(draft, run, selected);
-
-  // After selection, so that neither the context nor the feasibility can
-  // influence it.
-  const contextOf = (candidate: TransferCandidate) =>
-    club.status === 'available'
-      ? competitiveContext.assess({
-          season: criteria.season,
-          target: targetClubScope(criteria, club),
-          candidate: candidateClubScope(candidate),
-          standings,
-        })
-      : undefined;
-  const recommendations = selected.map((item, index) => {
-    const recommended = recommendation(item, index, contextOf(item.candidate));
-
-    return club.status === 'available'
-      ? {
-          ...recommended,
-          feasibility: feasibility.assess({
-            policy: criteria.recruitmentPolicy,
-            targetClub: {
-              clubId: club.tactical.club.clubId,
-              name: club.tactical.club.name,
-            },
-            player: recommended.player,
-            observedClub: recommended.mostRecentObservedClub,
-            competitiveContext: recommended.competitiveContext,
-            evidence: recruitmentEvidence,
-          }),
-        }
-      : recommended;
-  });
-  const provided = recommendations.length;
+export function assembleReport(input: ReportInput): UnexplainedReport {
+  const { criteria, club, analysis, pool, evaluation, selection } = input;
+  const requested = criteria.recommendationCount;
+  // Never padded: nobody unscorable or excluded is ever in `ranked`.
+  const selected = selection.ranked.slice(0, requested);
+  const provided = selected.length;
+  const causes = provided < requested ? shortfallCauses(input) : [];
 
   return {
     outcome: provided > 0 ? 'recommendations' : 'insufficient_evidence',
     criteria,
-    executiveSummary: draft.executiveSummary,
-    tacticalAssessment,
-    squadNeeds,
-    recommendations,
+    ...analysis,
+    recommendations: selected.map(recommendation),
     shortfall:
-      provided < criteria.recommendationCount
+      provided < requested
         ? {
-            requested: criteria.recommendationCount,
+            requested,
             provided,
-            reason: shortfallReason(draft, excluded),
+            reason: bounded(causes.map((item) => item.statement).join(' ')),
+            causes,
           }
         : null,
-    missingEvidence: missingEvidence(draft, excluded, provided, criteria),
-    dataCoverage: dataCoverage(club, searches),
-    limitations: limitations(club, searches, selected, recommendations),
+    missingEvidence: missingEvidence(input.reportedGaps, causes),
+    dataCoverage: dataCoverage(club, pool),
+    limitations: limitations(club, pool, selected),
+    recruitment: {
+      rankingPolicy: { ...RECRUITMENT_RANKING_POLICY },
+      budgetEnforcement: budgetEnforcement(criteria),
+      poolLimitPerRole: pool.limitPerRole,
+      minMinutes: pool.minMinutes,
+      roles: roleCoverage(pool, evaluation),
+      pool: {
+        distinctPlayers: pool.candidates.length,
+        observedInOwnSquad: evaluation.observedInOwnSquad,
+        unscorable: evaluation.unscorable,
+        scored: evaluation.scored.length,
+        excludedSellingClub: selection.excluded.excluded_selling_club,
+        excludedAboveFeeCap: selection.excluded.above_fee_cap,
+        ranked: selection.ranked.length,
+        tiers: Object.fromEntries(
+          RANKING_TIERS.map((tier) => [
+            tier,
+            selection.ranked.filter((item) => item.ranking.tier === tier)
+              .length,
+          ]),
+        ) as Record<RankingTier, number>,
+      },
+      scope: scopeStatement(pool),
+    },
+  };
+}
+
+export function narrativeSubject(report: UnexplainedReport): NarrativeSubject {
+  return {
+    squadNeeds: report.squadNeeds,
+    recommendations: report.recommendations,
+    recruitment: report.recruitment,
+    dataCoverage: report.dataCoverage,
+    requested: report.criteria.recommendationCount,
+  };
+}
+
+/** Adds the texts, and nothing else: whoever wrote them, the list is final. */
+export function explainReport(
+  report: UnexplainedReport,
+  explanation:
+    | { source: 'llm'; narrative: Narrative }
+    | { source: 'application'; fallbackReason: NarrativeFallbackReason },
+): TransferAnalysisResult {
+  const written = explanation.source === 'llm' ? explanation.narrative : null;
+
+  return {
+    outcome: report.outcome,
+    criteria: report.criteria,
+    executiveSummary:
+      written?.executiveSummary ??
+      bounded(applicationSummary(narrativeSubject(report))),
+    tacticalAssessment: report.tacticalAssessment,
+    squadNeeds: report.squadNeeds,
+    recommendations: report.recommendations.map((item, index) => ({
+      ...item,
+      ...(written?.players[index] ?? applicationTexts(item)),
+    })),
+    shortfall: report.shortfall,
+    missingEvidence: report.missingEvidence,
+    dataCoverage: report.dataCoverage,
+    limitations: report.limitations,
+    recruitment: {
+      ...report.recruitment,
+      narrative: {
+        source: explanation.source,
+        fallbackReason:
+          explanation.source === 'application'
+            ? explanation.fallbackReason
+            : null,
+      },
+    },
   };
 }
 
 // --- Tactical assessment and squad needs -------------------------------------
 
-function verifyAnalysis(
+/**
+ * Resolves every reference of the draft. A need becomes a recruitment role
+ * only after this, so a role always rests on evidence the run retrieved.
+ */
+export function verifyAnalysis(
   draft: TransferAnalysisDraft,
   club: ClubEvidence,
-): Pick<TransferAnalysisResult, 'tacticalAssessment' | 'squadNeeds'> {
+): VerifiedAnalysis {
   const { status, summary, characteristics, limitations } =
     draft.tacticalAssessment;
 
   if (club.status !== 'available') {
     if (
-      characteristics.length +
-        limitations.length +
-        draft.squadNeeds.length +
-        draft.candidates.length >
+      characteristics.length + limitations.length + draft.squadNeeds.length >
       0
     ) {
       throw new TransferAnalysisFailedError('unverifiable_output', [
@@ -243,112 +259,26 @@ function verifyAnalysis(
   return analysis;
 }
 
-// --- Candidates --------------------------------------------------------------
-
-function evaluateCandidates(
-  draft: TransferAnalysisDraft,
-  criteria: TransferAnalysisCriteria,
-  club: ClubEvidence,
-  run: AgentRunEvidence,
-  scoring: AssemblyInput['scoring'],
-): { eligible: EligibleCandidate[]; excluded: CandidateExclusion[] } {
-  const eligible: EligibleCandidate[] = [];
-  const excluded: CandidateExclusion[] = [];
-
-  if (club.status !== 'available') {
-    return { eligible, excluded };
-  }
-
-  const invented: string[] = [];
-
-  for (const proposal of draft.candidates) {
-    const verification = verifyCandidate(proposal, criteria, club, run);
-
-    if (verification.status === 'invented') {
-      invented.push(proposal.playerId);
-    } else if (verification.status === 'excluded') {
-      excluded.push(verification.exclusion);
-    } else {
-      const { candidate } = verification;
-      const scored = scoring.score({
-        ...candidate,
-        role: proposal.role.position,
-      });
-
-      if (scored.status === 'scored') {
-        eligible.push({ proposal, candidate, scored });
-      } else {
-        excluded.push({
-          kind: 'evidence',
-          playerId: candidate.playerId,
-          name: candidate.name,
-          reason:
-            scored.status === 'unsupported_position'
-              ? scored.reason
-              : scored.reasons.join(' '),
-        });
-      }
-    }
-  }
-
-  // One made-up player discredits the whole draft, not just that proposal.
-  if (invented.length > 0) {
-    throw new TransferAnalysisFailedError(
-      'unverifiable_output',
-      invented.map((id) => `candidate ${id} was not returned by any search`),
-    );
-  }
-
-  return { eligible, excluded };
-}
-
-/**
- * Ranking: suitability score, highest first. Ties, in order: higher evidence
- * confidence, more observed minutes, then player id (by code unit), so equal
- * evidence always gives the same order whatever order the draft used.
- *
- * Each score measures closeness to the heuristic profile of the candidate's
- * own role. Comparing scores across roles gives a reproducible order, not a
- * finding that one player would contribute more than another; results say so
- * in the heuristic_suitability_scores limitation.
- */
-export function compareCandidates(
-  a: EligibleCandidate,
-  b: EligibleCandidate,
-): number {
-  const confidence = ({ scored }: EligibleCandidate) =>
-    CONFIDENCE_LEVELS.indexOf(scored.evidenceConfidence.level);
-  const minutes = ({ candidate }: EligibleCandidate) =>
-    candidate.appearances.minutesPlayed.total ?? 0;
-  const [left, right] = [a.candidate.playerId, b.candidate.playerId];
-
-  return (
-    b.scored.suitability.score - a.scored.suitability.score ||
-    // CONFIDENCE_LEVELS is listed from high to low.
-    confidence(a) - confidence(b) ||
-    minutes(b) - minutes(a) ||
-    (left < right ? -1 : left > right ? 1 : 0)
-  );
-}
+// --- Recommendations ---------------------------------------------------------
 
 function recommendation(
-  { proposal, candidate, scored }: EligibleCandidate,
+  {
+    candidate,
+    need,
+    scored,
+    observedClub,
+    competitiveContext,
+    feasibility,
+    ranking,
+  }: RankedPlayer,
   index: number,
-  competitiveContext: RecommendationCompetitiveContext | undefined,
-): TransferRecommendation {
-  const recent = candidate.mostRecentObservedClub;
-  const clubReference = ({ clubId, name }: ObservedClub) => ({ clubId, name });
+): RankedRecommendation {
   const { leagueId, leagueName } = candidate.mostRecentAppearanceInScope;
 
   return {
     rank: index + 1,
     player: { playerId: candidate.playerId, name: candidate.name },
-    mostRecentObservedClub: {
-      status: recent.status,
-      club: recent.club && clubReference(recent.club),
-      clubs: recent.clubs.map(clubReference),
-      lastAppearanceDate: isoDate(recent.lastAppearanceAt),
-    },
+    mostRecentObservedClub: observedClub,
     league: { leagueId, name: leagueName },
     observedPositions: {
       lineupStarts: candidate.positions.lineupStarts,
@@ -359,162 +289,227 @@ function recommendation(
         (item) => item.position as ObservedPosition,
       ),
     },
-    role: proposal.role,
+    role: { position: need.position, description: need.roleDescription },
     suitability: scored.suitability,
     evidenceConfidence: {
       level: scored.evidenceConfidence.level,
       rationale: scored.evidenceConfidence.rationale,
     },
-    statistics: candidateStatistics(proposal, candidate, scored),
-    explanation: proposal.explanation,
-    strengths: proposal.strengths,
-    risks: proposal.risks,
-    uncertainties: proposal.uncertainties,
-    ...(competitiveContext && { competitiveContext }),
+    statistics: scored.statistics,
+    competitiveContext,
+    feasibility,
+    ranking: {
+      policyId: RECRUITMENT_RANKING_POLICY.id,
+      policyVersion: RECRUITMENT_RANKING_POLICY.version,
+      tier: ranking.tier,
+      reasons: ranking.reasons.map((code): RankingReason => ({
+        code,
+        statement: reasonStatement(code, feasibility),
+      })),
+    },
   };
 }
 
-/** Everything the score used, then the further metrics the draft named. */
-function candidateStatistics(
-  proposal: DraftCandidate,
-  candidate: TransferCandidate,
-  scored: ScoredCandidate,
-): PerformanceStatistic[] {
-  const included = new Set(scored.statistics.map((item) => item.metric));
+function reasonStatement(
+  code: RankingReasonCode,
+  { fee, signals, policy }: TransferFeasibilityAssessment,
+): string {
+  switch (code) {
+    case 'no_adverse_signal_identified':
+      return 'No adverse signal is documented in the evidence held. Whatever is not held is unknown, not favourable.';
+    case 'fee_unknown':
+    case 'fee_estimate_within_cap':
+    case 'fee_estimate_overlaps_cap':
+    case 'fee_estimate_above_cap':
+      return fee.statement;
+    case 'possible_excluded_selling_club':
+      return policy.flags.find((flag) => flag.code === code)!.statement;
+    case 'reported_unavailable':
+    case 'conflicting_availability_reports':
+      return signals.availability.statement;
+    case 'recent_transfer':
+    case 'conflicting_transfer_records':
+      return signals.recentTransfer.statement;
+    case 'documented_rivalry':
+      return signals.rivalry.statement;
+    case 'material_sporting_step_down':
+      return signals.sporting.statement;
+    case 'materially_lower_reputation':
+    case 'conflicting_reputation_scores':
+      return signals.reputation.statement;
+  }
+}
 
-  return [
-    ...scored.statistics,
-    ...proposal.relevantMetrics
-      .filter((metric) => !included.has(metric))
-      .map((metric) => readPerformanceStatistic(metric, candidate)),
-  ];
+// --- Pool --------------------------------------------------------------------
+
+function roleCoverage(
+  pool: RecruitmentPool,
+  { scoredByRole }: PoolEvaluation,
+): RecruitmentRoleCoverage[] {
+  return pool.roles.map((role) =>
+    role.status === 'searched'
+      ? {
+          position: role.position,
+          status: role.status,
+          reason: null,
+          searchedBy: role.searchedBy,
+          eligiblePlayers: role.eligiblePlayers,
+          pooledPlayers: role.playerIds.length,
+          truncated: role.truncated,
+          scoredPlayers: scoredByRole.get(role.position) ?? 0,
+        }
+      : {
+          position: role.position,
+          status: role.status,
+          reason: role.reason,
+          searchedBy: [],
+          eligiblePlayers: 0,
+          pooledPlayers: 0,
+          truncated: false,
+          scoredPlayers: 0,
+        },
+  );
+}
+
+type SearchedRole = Extract<
+  RecruitmentPool['roles'][number],
+  { status: 'searched' }
+>;
+
+const searchedRoles = (pool: RecruitmentPool): SearchedRole[] =>
+  pool.roles.filter((role) => role.status === 'searched');
+
+const truncatedRoles = (pool: RecruitmentPool): SearchedRole[] =>
+  searchedRoles(pool).filter((role) => role.truncated);
+
+function scopeStatement(pool: RecruitmentPool): string {
+  if (searchedRoles(pool).length === 0) {
+    return 'No recruitment role was searched, so no player was considered.';
+  }
+
+  const criteria = `an observed start in an identified position and at least ${pool.minMinutes} observed minutes in the recruitment scope`;
+
+  return truncatedRoles(pool).length > 0
+    ? `The ranking covers the ${pool.candidates.length} players retrieved into bounded pools of at most ${pool.limitPerRole} per role, not every player with ${criteria}. It is the best of those pools, and a higher-scoring player may be outside them.`
+    : `The ranking covers every player found with ${criteria}.`;
+}
+
+function truncationStatement(pool: RecruitmentPool): string {
+  return truncatedRoles(pool)
+    .map(
+      (role) =>
+        `${role.playerIds.length} of ${role.eligiblePlayers} eligible players were considered for ${positionLabel(role.position)}.`,
+    )
+    .join(' ');
 }
 
 // --- Shortfall ---------------------------------------------------------------
 
-/**
- * Fewer recommendations than requested are a football finding only if the
- * agent did look and its tools worked. Otherwise the analysis fails, instead
- * of reporting missing work as missing evidence.
- */
-function checkShortfallIsGenuine(
-  draft: TransferAnalysisDraft,
-  club: ClubEvidence,
-  searches: readonly TransferCandidateSearchResult[],
-  selected: readonly EligibleCandidate[],
-  excluded: readonly CandidateExclusion[],
-  run: AgentRunEvidence,
-): void {
+/** Never empty when there is a shortfall. */
+function shortfallCauses({
+  criteria,
+  club,
+  analysis,
+  pool,
+  evaluation,
+  selection: { excluded },
+}: ReportInput): ShortfallCause[] {
   if (club.status !== 'available') {
-    return;
+    return [
+      {
+        code: 'no_club_evidence',
+        statement:
+          club.status === 'unknown_club'
+            ? 'The recruiting club is not in the ingested data, so its needs cannot be identified.'
+            : 'The recruiting club has no ingested match in the requested scope, so its needs cannot be identified.',
+      },
+    ];
   }
 
-  const failures = unexpectedFailures(run);
-
-  if (failures.length > 0) {
-    throw new TransferAnalysisFailedError(
-      'tool_failure',
-      failures.map((item) => `${item.toolName} failed`),
-    );
+  if (analysis.squadNeeds.length === 0) {
+    return [
+      {
+        code: 'no_identified_need',
+        statement:
+          'The club analysis identified no squad need, so no recruitment role was searched.',
+      },
+    ];
   }
 
-  const searchable = draft.squadNeeds.some(
-    (need) => scoringProfileFor(need.position).status === 'supported',
+  const unsupported = pool.roles.filter(
+    (role) => role.status === 'unsupported',
   );
+  const considered = pool.candidates.length - evaluation.observedInOwnSquad;
+  const byClub = excluded.excluded_selling_club;
+  const byFee = excluded.above_fee_cap;
+  const causes: (ShortfallCause | false)[] = [
+    unsupported.length > 0 && {
+      code: 'unsupported_position',
+      statement: `No candidate can be scored for: ${unsupported.map((role) => `${positionLabel(role.position)} (${role.reason})`).join('; ')}.`,
+    },
+    searchedRoles(pool).length > 0 &&
+      considered < criteria.recommendationCount && {
+        code: 'few_candidates_found',
+        statement: `The searches found ${considered} players outside the club's own squad who meet the criteria.`,
+      },
+    evaluation.unscorable > 0 && {
+      code: 'insufficient_football_evidence',
+      statement: `${evaluation.unscorable} of the players considered lack the match evidence that a suitability score needs.`,
+    },
+    byClub + byFee > 0 && {
+      code: 'policy_exclusion',
+      statement:
+        [
+          `The requested recruitment policy excluded ${byClub + byFee} players who had enough football evidence:`,
+          [
+            byClub > 0 && `${byClub} last observed at an excluded selling club`,
+            byFee > 0 &&
+              `${byFee} with a fee estimate wholly above the strict maximum`,
+          ]
+            .filter(Boolean)
+            .join(' and '),
+        ].join(' ') + '.',
+    },
+    truncatedRoles(pool).length > 0 && {
+      code: 'pool_truncated',
+      statement: `Further eligible players were not assessed. ${truncationStatement(pool)}`,
+    },
+  ];
 
-  if (searches.length === 0 && searchable) {
-    throw new TransferAnalysisFailedError('unverifiable_output', [
-      'no candidate search used the requested season, recruitment leagues and club exclusion',
-    ]);
-  }
-
-  if (
-    selected.length === 0 &&
-    excluded.length > 0 &&
-    excluded.every((item) => item.kind === 'proposal')
-  ) {
-    throw new TransferAnalysisFailedError(
-      'unverifiable_output',
-      excluded.map((item) => `candidate ${item.playerId}: ${item.reason}`),
-    );
-  }
+  return causes
+    .filter((cause) => cause !== false)
+    .map((cause) => ({ ...cause, statement: bounded(cause.statement) }));
 }
 
-/** The summary must not promote a candidate who is not in the report. */
-function checkSummary(
-  draft: TransferAnalysisDraft,
-  run: AgentRunEvidence,
-  selected: readonly EligibleCandidate[],
-): void {
-  const reported = new Set(selected.map((item) => item.candidate.playerId));
-  const names = candidateNames(run);
-  const issues = draft.candidates
-    .filter(
-      ({ playerId }) =>
-        !reported.has(playerId) &&
-        mentionsName(draft.executiveSummary, names.get(playerId) ?? ''),
-    )
-    .map(
-      ({ playerId }) =>
-        `executiveSummary names candidate ${playerId}, who is not recommended`,
-    );
-
-  if (issues.length > 0) {
-    throw new TransferAnalysisFailedError('unverifiable_output', issues);
-  }
-}
-
-function shortfallReason(
-  draft: TransferAnalysisDraft,
-  excluded: readonly CandidateExclusion[],
-): string {
-  const exclusions = excluded.map(describeExclusion).join(' ');
-
-  return bounded(
-    [
-      draft.shortfallReason,
-      excluded.length > 0
-        ? `${excluded.length} of ${draft.candidates.length} proposed candidates did not pass verification or scoring. ${exclusions}`
-        : null,
-    ]
-      .filter((item) => item !== null)
-      .join(' '),
-  );
-}
-
-/** Evidence gaps found here come first, then those the draft reported. */
+/** Gaps in the football evidence only: a policy exclusion is none. */
 function missingEvidence(
-  draft: TransferAnalysisDraft,
-  excluded: readonly CandidateExclusion[],
-  provided: number,
-  criteria: TransferAnalysisCriteria,
+  reported: readonly string[],
+  causes: readonly ShortfallCause[],
 ): string[] {
-  const found =
-    provided < criteria.recommendationCount
-      ? excluded
-          .filter((item) => item.kind === 'evidence')
-          .map((item) => bounded(describeExclusion(item)))
-      : [];
+  const found = causes
+    .filter(({ code }) =>
+      [
+        'unsupported_position',
+        'few_candidates_found',
+        'insufficient_football_evidence',
+      ].includes(code),
+    )
+    .map((cause) => cause.statement);
 
-  return [...found, ...draft.missingEvidence].slice(
+  return [...found, ...reported].slice(
     0,
     TRANSFER_ANALYSIS_LIMITS.maxListEntries,
   );
-}
-
-function describeExclusion({ name, reason }: CandidateExclusion): string {
-  return `${name}: ${reason}${reason.endsWith('.') ? '' : '.'}`;
 }
 
 // --- Coverage ----------------------------------------------------------------
 
 function dataCoverage(
   club: ClubEvidence,
-  searches: readonly TransferCandidateSearchResult[],
+  pool: RecruitmentPool,
 ): TransferAnalysisCoverage {
   const analysed = club.status === 'available' ? club : null;
-  // Qualifying searches share one scope, so any of them describes it.
-  const recruitment = searches.at(-1)?.dataCoverage;
+  const recruitment = pool.dataCoverage;
   const kickoffs = [
     analysed?.tactical.matches.earliestKickoffAt,
     analysed?.tactical.matches.latestKickoffAt,
@@ -531,11 +526,7 @@ function dataCoverage(
     targetClubMatchesWithLineups:
       analysed?.squad.coverage.matchesWithLineups ?? 0,
     recruitmentMatches: recruitment?.matchesInScope ?? 0,
-    candidatesConsidered: new Set(
-      searches.flatMap((search) =>
-        search.candidates.map((item) => item.playerId),
-      ),
-    ).size,
+    candidatesConsidered: pool.candidates.length,
     earliestKickoffDate: kickoffs.length
       ? isoDate(new Date(Math.min(...kickoffs)))
       : null,
@@ -549,18 +540,16 @@ function dataCoverage(
 
 function limitations(
   club: ClubEvidence,
-  searches: readonly TransferCandidateSearchResult[],
-  selected: readonly EligibleCandidate[],
-  recommendations: readonly TransferRecommendation[],
+  pool: RecruitmentPool,
+  selected: readonly RankedPlayer[],
 ): TransferAnalysisLimitation[] {
-  const search = searches.at(-1) ?? null;
   const conditional: [
     TransferAnalysisLimitation['code'],
     (string | null | false)[],
   ][] = [
     ['target_club_data_incomplete', targetClubGaps(club)],
-    ['recruitment_data_incomplete', recruitmentGaps(search)],
-    ['small_sample', smallSamples(club, search, selected)],
+    ['recruitment_data_incomplete', recruitmentGaps(pool.dataCoverage)],
+    ['small_sample', smallSamples(club, pool.dataCoverage, selected)],
     ['partial_metric_coverage', partialCoverage(club, selected)],
     [
       'ambiguous_club_evidence',
@@ -570,7 +559,7 @@ function limitations(
             candidate.mostRecentObservedClub.status === 'ambiguous',
         ) &&
           'At least one recommended player has several clubs at their latest observed kick-off; no current club is chosen.',
-        (search?.exclusion?.excludedWithAmbiguousClubEvidence ?? 0) > 0 &&
+        pool.excludedWithAmbiguousClubEvidence > 0 &&
           'Some players were left out of the search because the recruiting club is one of several clubs at their latest observed kick-off.',
       ],
     ],
@@ -586,11 +575,18 @@ function limitations(
       [
         selected.length > 0 &&
           'Suitability scores measure how closely observed output matches uncalibrated, heuristic role profiles. They are not probabilities of success.',
-        new Set(selected.map((item) => item.scored.profile.id)).size > 1 &&
-          'Candidates for different roles are scored against different profiles, so their relative ranks are an ordering convention, not a comparison of quality.',
+        selected.length > 0 &&
+          'Scores of different roles come from different profiles, and scores of different leagues are not adjusted for the level of play, so relative ranks across them are an ordering convention, not a comparison of quality.',
       ],
     ],
-    ['feasibility_assessed_separately', feasibilityCaveats(recommendations)],
+    ['feasibility_assessed_separately', feasibilityCaveats(selected)],
+    [
+      'candidate_pool_truncated',
+      [
+        truncatedRoles(pool).length > 0 &&
+          `${truncationStatement(pool)} The recommendations are the best of the players considered, not of every eligible player.`,
+      ],
+    ],
   ];
 
   return [
@@ -601,7 +597,7 @@ function limitations(
     },
     {
       code: 'no_contract_wage_valuation_or_availability_data',
-      message: quotesRecruitmentEvidence(recommendations)
+      message: quotesRecruitmentEvidence(selected)
         ? 'The match data holds no contract, wage, age, valuation, injury or transfer availability information, and none is inferred. Fee estimates and reports quoted under feasibility come from separately recorded sources.'
         : 'No contract, wage, age, valuation, injury or transfer availability data is held, and none is inferred.',
     },
@@ -618,41 +614,35 @@ function limitations(
   ];
 }
 
-/** Which recommendations the policy would exclude, and where to look. */
+/** What the tiers rest on, and whom they concern. */
 function feasibilityCaveats(
-  recommendations: readonly TransferRecommendation[],
+  selected: readonly RankedPlayer[],
 ): (string | false)[] {
-  const named = (status: PolicyStatus) =>
-    recommendations
-      .filter((item) => item.feasibility?.policy.status === status)
-      .map((item) => item.player.name)
+  const named = (tier: RankingTier) =>
+    selected
+      .filter((item) => item.ranking.tier === tier)
+      .map((item) => item.candidate.name)
       .join(', ');
-  const excluded = named('would_be_excluded');
   const review = named('needs_review');
+  const adverse = named('documented_adverse_signals');
 
   return [
-    recommendations.length > 0 &&
-      'Feasibility is assessed for each recommendation by the application, from recorded evidence. The executive summary and the explanations are written without it and are not a feasibility assessment.',
-    recommendations.some((item) => item.feasibility?.policy.flags.length) &&
-      'The recruitment policy did not influence selection or ranking.',
-    excluded !== '' && `It would exclude: ${excluded}.`,
-    review !== '' && `It needs review for: ${review}.`,
+    selected.length > 0 &&
+      'Feasibility is assessed by the application from recorded evidence, and orders the recommendations into priority tiers without changing any suitability score. A player without an identified barrier is not thereby a feasible transfer: evidence that is not held is unknown.',
+    review !== '' && `Needs review: ${review}.`,
+    adverse !== '' && `Adverse signals are documented for: ${adverse}.`,
   ];
 }
 
-function quotesRecruitmentEvidence(
-  recommendations: readonly TransferRecommendation[],
-): boolean {
-  return recommendations.some(
-    ({ feasibility }) =>
-      feasibility &&
-      [
-        feasibility.fee,
-        feasibility.signals.rivalry,
-        feasibility.signals.recentTransfer,
-        feasibility.signals.availability,
-        feasibility.signals.reputation,
-      ].some(({ evidence }) => evidence.length > 0),
+function quotesRecruitmentEvidence(selected: readonly RankedPlayer[]): boolean {
+  return selected.some(({ feasibility }) =>
+    [
+      feasibility.fee,
+      feasibility.signals.rivalry,
+      feasibility.signals.recentTransfer,
+      feasibility.signals.availability,
+      feasibility.signals.reputation,
+    ].some(({ evidence }) => evidence.length > 0),
   );
 }
 
@@ -689,16 +679,15 @@ function targetClubGaps(club: ClubEvidence): (string | false)[] {
 }
 
 function recruitmentGaps(
-  search: TransferCandidateSearchResult | null,
+  coverage: SearchDataCoverage | null,
 ): (string | false)[] {
-  if (!search) {
+  if (!coverage) {
     return [
       'No candidate search was made, so recruitment matches and candidates were not counted.',
     ];
   }
 
-  const { leagues, matchesInScope, requestedLeaguesWithoutMatches } =
-    search.dataCoverage;
+  const { leagues, matchesInScope, requestedLeaguesWithoutMatches } = coverage;
   const covered = (
     field:
       | 'matchesWithPlayerStatistics'
@@ -738,12 +727,12 @@ function gap(
 
 function smallSamples(
   club: ClubEvidence,
-  search: TransferCandidateSearchResult | null,
-  selected: readonly EligibleCandidate[],
+  coverage: SearchDataCoverage | null,
+  selected: readonly RankedPlayer[],
 ): (string | false)[] {
   const clubMatches =
     club.status === 'available' ? club.tactical.coverage.ingestedMatches : 0;
-  const recruitmentMatches = search?.dataCoverage.matchesInScope ?? 0;
+  const recruitmentMatches = coverage?.matchesInScope ?? 0;
   const few = (count: number) => count > 0 && count < SMALL_SAMPLE_MATCHES;
   const thin = selected.filter(
     ({ scored }) => scored.evidenceConfidence.volumeLevel === 'low',
@@ -761,7 +750,7 @@ function smallSamples(
 
 function partialCoverage(
   club: ClubEvidence,
-  selected: readonly EligibleCandidate[],
+  selected: readonly RankedPlayer[],
 ): (string | false)[] {
   const partial =
     club.status === 'available'
@@ -783,14 +772,6 @@ function partialCoverage(
 }
 
 // --- Helpers -----------------------------------------------------------------
-
-function candidateNames(run: AgentRunEvidence): Map<string, string> {
-  return new Map(
-    allSearches(run).flatMap((search) =>
-      search.candidates.map((item) => [item.playerId, item.name] as const),
-    ),
-  );
-}
 
 function bounded(text: string): string {
   const max = TRANSFER_ANALYSIS_LIMITS.maxTextLength;

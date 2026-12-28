@@ -1,21 +1,18 @@
-import type { TransferAnalysisDraft } from '../transfer-analysis-draft.dto.js';
+import type { TransferCandidate } from '../../recruitment/transfer-candidate.dto.js';
 import type { TransferAnalysisCriteria } from '../transfer-analysis.dto.js';
-import {
-  proposedCandidates,
-  type AgentRunEvidence,
-} from '../transfer-analysis.evidence.js';
 import type { RecruitmentEvidenceQuery } from './recruitment-evidence.source.js';
 
 /**
- * The players and clubs one analysis may need evidence about, so that it can
- * be read in one lookup before the assembly. Pure.
+ * The players and clubs one analysis needs evidence about: every candidate
+ * that may be ranked, so that it is read in one lookup. Pure.
  */
 export function recruitmentEvidenceQuery(
-  criteria: TransferAnalysisCriteria,
-  draft: TransferAnalysisDraft,
-  run: AgentRunEvidence,
+  criteria: Pick<TransferAnalysisCriteria, 'clubId'>,
+  candidates: readonly Pick<
+    TransferCandidate,
+    'playerId' | 'mostRecentObservedClub'
+  >[],
 ): RecruitmentEvidenceQuery {
-  const candidates = proposedCandidates(criteria, draft, run);
   const clubIds = candidates.flatMap(({ mostRecentObservedClub }) =>
     mostRecentObservedClub.clubs.map(({ clubId }) => clubId),
   );

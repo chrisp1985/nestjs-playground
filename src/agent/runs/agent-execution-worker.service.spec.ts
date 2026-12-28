@@ -31,6 +31,7 @@ import {
 } from '../../football/transfer-analysis/transfer-analysis.errors.js';
 
 import {
+    InvalidTransferAnalysisRequestError,
     InvalidTransferAnalysisResultError,
 } from '../../football/transfer-analysis/transfer-analysis.validation.js';
 
@@ -496,7 +497,7 @@ describe('AgentExecutionWorkerService', () => {
                 'tacticalAssessment.limitations[1] must be an object',
             ]);
             const description =
-                'The agent completed, but its draft failed validation: ' +
+                'The club analysis finished, but its draft failed validation: ' +
                 'tacticalAssessment.limitations[0] must be an object; ' +
                 'tacticalAssessment.limitations[1] must be an object.';
 
@@ -567,7 +568,7 @@ describe('AgentExecutionWorkerService', () => {
                 transferAnalysis.analyse.mockRejectedValue(
                     new TransferAnalysisFailedError(
                         'unverifiable_output',
-                        ['candidates[0].playerId was not returned by a search'],
+                        ['squadNeeds[0].evidence was not retrieved'],
                     ),
                 );
 
@@ -579,11 +580,34 @@ describe('AgentExecutionWorkerService', () => {
                     .toHaveBeenCalledWith(
                         runId,
                         token,
-                        'Attempt 2 of 3 failed: The agent completed, but its ' +
-                            'draft failed evidence verification (unverifiable_output): ' +
-                            'candidates[0].playerId was not returned by a search. ' +
+                        'Attempt 2 of 3 failed: The club analysis finished, but its ' +
+                            'evidence could not be verified (unverifiable_output): ' +
+                            'squadNeeds[0].evidence was not retrieved. ' +
                             'Retry pending.',
                     );
+            });
+
+            it('fails a request that no retry can mend at once', async () => {
+                transferAnalysis.analyse.mockRejectedValue(
+                    new InvalidTransferAnalysisRequestError([
+                        'request.x has clubs that are not in the local club data: c_9',
+                    ]),
+                );
+
+                await service.process(runId, 1);
+
+                expect(runs.appendEvent)
+                    .toHaveBeenCalledWith(
+                        runId,
+                        token,
+                        expect.objectContaining({
+                            type: 'attempt_failed',
+                            attempt: 1,
+                            retryScheduled: false,
+                        }),
+                    );
+                expect(runs.markFailed.mock.calls[0][2]).toContain('c_9');
+                expect(runs.releaseForRetry).not.toHaveBeenCalled();
             });
 
             it('does not expose the issues of an assembly defect', async () => {
@@ -599,7 +623,7 @@ describe('AgentExecutionWorkerService', () => {
                     runs.releaseForRetry.mock.calls[0];
 
                 expect(message).toBe(
-                    'Attempt 1 of 3 failed: The agent completed, but the ' +
+                    'Attempt 1 of 3 failed: The candidates were ranked, but the ' +
                         'assembled report failed validation. Retry pending.',
                 );
             });

@@ -27,6 +27,12 @@ FROM observed o
 JOIN football_clubs c ON c.club_id = o.club_id
 ORDER BY c.name, c.club_id`;
 
+/** Which of the ids are in the local club catalogue, whatever the season. */
+export const KNOWN_CLUB_IDS_SQL = `
+SELECT club_id AS "clubId"
+FROM football_clubs
+WHERE club_id = ANY($1::text[])`;
+
 /** Reads the local database only; never PitchAPI. */
 @Injectable()
 export class ObservedClubRepository {
@@ -46,5 +52,14 @@ export class ObservedClubRepository {
       name,
       imageUrl,
     }));
+  }
+
+  async findKnownIds(clubIds: readonly string[]): Promise<string[]> {
+    const rows: { clubId: string }[] = await this.dataSource.query(
+      KNOWN_CLUB_IDS_SQL,
+      [[...clubIds]],
+    );
+
+    return rows.map(({ clubId }) => clubId);
   }
 }
