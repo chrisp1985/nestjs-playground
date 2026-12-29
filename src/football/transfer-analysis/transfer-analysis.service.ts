@@ -20,6 +20,7 @@ import { LeagueStandingsEvidenceService } from './competitive-context/league-sta
 import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
 import { reportFacts } from './narrative/recommendation-facts.js';
 import { RecommendationNarrativeService } from './narrative/recommendation-narrative.service.js';
+import { ClubRecruitmentProfileSource } from './recruitment-preference/club-recruitment-profile.source.js';
 import { recruitmentEvidenceQuery } from './recruitment-evidence/recruitment-evidence.scope.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import { SuitabilityScoringService } from './scoring/suitability-scoring.service.js';
@@ -118,7 +119,8 @@ interface ClubAnalysis {
  *   2. candidate_selection  The application alone retrieves a bounded pool for
  *                           each role, scores every player, gathers standings
  *                           and recruitment evidence for all of them, applies
- *                           the policy and ranks (see selection/).
+ *                           the policy and the club's configured recruitment
+ *                           profile, and ranks (see selection/).
  *   3. explanation          The final list is put into words, by an LLM that
  *                           sees nothing else and can change nothing, or else
  *                           by the application (see narrative/).
@@ -156,6 +158,11 @@ export class TransferAnalysisService {
     >,
     @Inject(TransferFeasibilityService)
     private readonly feasibility: Pick<TransferFeasibilityService, 'assess'>,
+    @Inject(ClubRecruitmentProfileSource)
+    private readonly profiles: Pick<
+      ClubRecruitmentProfileSource,
+      'findProfile'
+    >,
     @Inject(RecommendationNarrativeService)
     private readonly narrative: Pick<RecommendationNarrativeService, 'write'>,
     @Inject(TRANSFER_ANALYSIS_EXECUTION_LIMITS)
@@ -309,7 +316,7 @@ export class TransferAnalysisService {
           };
     const candidates = evaluation.scored.map((item) => item.candidate);
     // One lookup each for everybody who may be ranked, before any ranking.
-    const [standings, evidence] = await beforeDeadline(() =>
+    const [standings, evidence, profile] = await beforeDeadline(() =>
       Promise.all([
         this.standings.gather(
           criteria.season,
@@ -320,6 +327,8 @@ export class TransferAnalysisService {
         this.recruitmentEvidence.gather(
           recruitmentEvidenceQuery(criteria, candidates),
         ),
+        // Rejects when it fails, unlike the others: see the source.
+        this.profiles.findProfile(criteria.clubId),
       ]),
     );
     const assessed =
@@ -329,6 +338,7 @@ export class TransferAnalysisService {
             club,
             standings,
             evidence,
+            profile,
             competitiveContext: this.competitiveContext,
             feasibility: this.feasibility,
           })

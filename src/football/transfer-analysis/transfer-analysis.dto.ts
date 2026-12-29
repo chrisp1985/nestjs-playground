@@ -1,5 +1,6 @@
 import type { RecommendationCompetitiveContext } from './competitive-context/competitive-context.dto.js';
 import type { TransferFeasibilityAssessment } from './feasibility/transfer-feasibility.dto.js';
+import type { RecruitmentPreferenceAssessment } from './recruitment-preference/recruitment-preference.dto.js';
 import type {
   BudgetEnforcement,
   RecommendationRanking,
@@ -26,9 +27,10 @@ import type { TeamMetricCoverage } from '../tactics/team-tactical-metrics.js';
  * matches, which says nothing about contracts, wages, valuations or
  * availability; none may be invented.
  *
- * The one exception is each recommendation's `feasibility`. It quotes
+ * The exception is each recommendation's `feasibility`. It quotes
  * separately recorded evidence, such as fee estimates, always with its source
- * and date, and reports whatever is not recorded as unknown.
+ * and date, and reports whatever is not recorded as unknown. The age in its
+ * `recruitmentPreference` comes from the same recorded evidence.
  *
  * As everywhere in the football domain, `null` means "not reported" and is
  * never used for zero; zero is never used for "not reported".
@@ -396,6 +398,13 @@ export interface TransferRecommendation {
    * before tiers existed, which are in score order whatever the policy.
    */
   ranking?: RecommendationRanking;
+  /**
+   * The recruiting club's configured profile, the player's age as far as
+   * evidence gives it, and the bounded adjustment that orders the player
+   * within the tier. No part of `suitability` or `feasibility`. Absent from
+   * results of ranking policy 1.0.0 and older.
+   */
+  recruitmentPreference?: RecruitmentPreferenceAssessment;
 }
 
 // --- Result ------------------------------------------------------------------
@@ -453,6 +462,7 @@ export const TRANSFER_ANALYSIS_LIMITATION_CODES = [
   'heuristic_suitability_scores',
   'feasibility_assessed_separately',
   'candidate_pool_truncated',
+  'configured_recruitment_preference',
 ] as const;
 
 export type TransferAnalysisLimitationCode =

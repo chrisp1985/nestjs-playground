@@ -55,7 +55,12 @@ export type RankedRecommendation = Omit<
   TransferRecommendation,
   keyof NarrativeTexts
 > &
-  Required<Pick<TransferRecommendation, 'feasibility' | 'ranking'>>;
+  Required<
+    Pick<
+      TransferRecommendation,
+      'feasibility' | 'ranking' | 'recruitmentPreference'
+    >
+  >;
 
 /** The parts of a finished report that its texts are about. */
 export interface NarrativeSubject {
@@ -142,11 +147,42 @@ export function playerFacts(item: RankedRecommendation): PlayerFacts {
           text: finding.statement,
         })),
       { ref: ref('signal.sporting'), text: signals.sporting.statement },
+      ...preferenceFacts(item).map(({ name, text }) => ({
+        ref: ref(name),
+        text,
+      })),
     ],
-    concerns: item.ranking.reasons
-      .filter((reason) => isConcern(reason.code))
-      .map((reason) => ref(`reason.${reason.code}`)),
+    concerns: [
+      ...item.ranking.reasons
+        .filter((reason) => isConcern(reason.code))
+        .map((reason) => ref(`reason.${reason.code}`)),
+      ...(ageLeavesPreferenceOpen(item) ? [ref('preference.age')] : []),
+    ],
   };
+}
+
+/** Nothing for a club without a profile and a player without a recorded age. */
+function preferenceFacts({
+  recruitmentPreference: { profile, age, adjustment, limitations },
+}: RankedRecommendation): { name: string; text: string }[] {
+  return [
+    ...(profile || age.evidence.length > 0
+      ? [{ name: 'preference.age', text: age.statement }]
+      : []),
+    ...(profile
+      ? [
+          { name: 'preference.adjustment', text: adjustment.statement },
+          { name: 'preference.basis', text: limitations.join(' ') },
+        ]
+      : []),
+  ];
+}
+
+/** The profile asks for an age that the evidence does not give. */
+function ageLeavesPreferenceOpen({
+  recruitmentPreference: { adjustment },
+}: RankedRecommendation): boolean {
+  return adjustment.reason === 'age_unknown';
 }
 
 // --- The application's own texts ---------------------------------------------
@@ -176,6 +212,9 @@ export function applicationTexts(item: RankedRecommendation): NarrativeTexts {
       scoreStatement(item),
       sampleStatement(item),
       TIER_STATEMENTS[item.ranking.tier],
+      ...(item.recruitmentPreference.profile?.enabled
+        ? [item.recruitmentPreference.adjustment.statement]
+        : []),
     ].join(' '),
     strengths:
       strong.length > 0
@@ -188,6 +227,9 @@ export function applicationTexts(item: RankedRecommendation): NarrativeTexts {
     ],
     uncertainties: [
       ...statements(REVIEW_REASON_CODES),
+      ...(ageLeavesPreferenceOpen(item)
+        ? [item.recruitmentPreference.age.statement]
+        : []),
       ...item.suitability.breakdown
         .filter((component) => component.status === 'unavailable')
         .map(statement),
@@ -242,7 +284,14 @@ const TIER_LABELS: Readonly<Record<RankingTier, string>> = {
 };
 
 function headline(item: RankedRecommendation): string {
-  return `${item.player.name}, ${positionLabel(item.role.position)}, suitability ${item.suitability.score} of 100, ${TIER_LABELS[item.ranking.tier]}.`;
+  const { points, rankingScore } = item.recruitmentPreference.adjustment;
+  // Else a lower score above a higher one would go unexplained.
+  const adjusted =
+    points === 0
+      ? ''
+      : ` (ordered as ${rankingScore} for the configured age preference)`;
+
+  return `${item.player.name}, ${positionLabel(item.role.position)}, suitability ${item.suitability.score} of 100${adjusted}, ${TIER_LABELS[item.ranking.tier]}.`;
 }
 
 function scoreStatement(item: RankedRecommendation): string {

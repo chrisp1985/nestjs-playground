@@ -54,6 +54,13 @@ Rules:
   identified" does not mean that a transfer is possible or likely.
 - Say nothing about fees, contracts, wages, injuries, availability or a
   player's wishes beyond what a cited fact states.
+- A recruitment profile is a configured assumption. Never call it the club's
+  strategy, policy or wish. State an adjustment only as its fact does, and
+  never work one out or say what it should be.
+- Give an age only as a cited fact gives it; an unknown age stays unknown. Do
+  not describe a player as young or old. Age may stand in for resale
+  potential only where a cited fact says so: say nothing of future prices,
+  profit or the likelihood of a sale.
 - Scores compare players with heuristic profiles. Do not call them
   probabilities or predictions.
 - In a player's texts name no other player. Write one to three sentences per

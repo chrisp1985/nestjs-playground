@@ -14,6 +14,10 @@ import {
   RecommendationNarrativeService,
   TRANSFER_ANALYSIS_NARRATIVE,
 } from './narrative/recommendation-narrative.service.js';
+import {
+  ClubRecruitmentProfileSource,
+  ConfiguredClubRecruitmentProfileSource,
+} from './recruitment-preference/club-recruitment-profile.source.js';
 import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
@@ -80,6 +84,14 @@ import {
       useFactory: (config: ConfigService): RecruitmentEvidenceSource =>
         ConfiguredRecruitmentEvidenceSource.fromFile(
           config.get<string>('RECRUITMENT_EVIDENCE_FILE'),
+        ),
+    },
+    {
+      provide: ClubRecruitmentProfileSource,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): ClubRecruitmentProfileSource =>
+        ConfiguredClubRecruitmentProfileSource.fromFile(
+          config.get<string>('RECRUITMENT_PROFILES_FILE'),
         ),
     },
     {

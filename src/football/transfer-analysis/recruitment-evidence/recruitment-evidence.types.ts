@@ -1,6 +1,7 @@
 /*
  * Recruitment evidence that match data cannot give: what others have
- * published about a player's likely fee, about clubs, and about transfers.
+ * published about a player's likely fee and date of birth, about clubs, and
+ * about transfers.
  *
  * Provider-independent. Every record is dated and attributed, and names
  * players and clubs by the stable provider ids the ingested football data
@@ -97,12 +98,23 @@ export interface AvailabilityReport extends EvidenceProvenance {
   summary: string;
 }
 
+/**
+ * A player's date of birth as the source gives it. Never derived from an age,
+ * from match data or from another player of the same name.
+ */
+export interface PlayerDateOfBirth extends EvidenceProvenance {
+  playerId: string;
+  /** YYYY-MM-DD. */
+  dateOfBirth: string;
+}
+
 export interface RecruitmentEvidenceRecords {
   feeEstimates: TransferFeeEstimate[];
   rivalries: ClubRivalry[];
   reputationAssessments: ClubReputationAssessment[];
   completedTransfers: CompletedTransfer[];
   availabilityReports: AvailabilityReport[];
+  datesOfBirth: PlayerDateOfBirth[];
 }
 
 export function noRecruitmentEvidence(): RecruitmentEvidenceRecords {
@@ -112,5 +124,6 @@ export function noRecruitmentEvidence(): RecruitmentEvidenceRecords {
     reputationAssessments: [],
     completedTransfers: [],
     availabilityReports: [],
+    datesOfBirth: [],
   };
 }

@@ -38,6 +38,9 @@ export const envValidationSchema = Joi.object({
   // JSON file of sourced recruitment evidence (fee estimates, rivalries and
   // so on). Without it, feasibility evidence is reported as unknown.
   RECRUITMENT_EVIDENCE_FILE: Joi.string().allow('').optional(),
+  // JSON file of configured club recruitment profiles. Clubs without one are
+  // ranked without any preference.
+  RECRUITMENT_PROFILES_FILE: Joi.string().allow('').optional(),
 });
 
 // Standalone football ingestion needs the database and PitchAPI only, not the

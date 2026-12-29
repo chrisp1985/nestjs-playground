@@ -62,11 +62,11 @@ export class InvalidRecommendationNarrativeError extends Error {
 const MAX_LIST_ENTRIES = 10;
 
 /**
- * Words that claim something about a transfer which the match data cannot
- * show. Allowed only where a cited fact uses the same word.
+ * Words that claim something about a transfer or an age which the match data
+ * cannot show. Allowed only where a cited fact uses the same word.
  */
 const CLAIM_WORDS =
-  /(?<![\p{L}\p{N}])(affordable|attainable|available|bargain|cheap|contract(?:s|ed|ual)?|feasible|guaranteed|injur(?:y|ies|ed)|obtainable|realistic|unavailable|valuation|valued|wages?|willing|unwilling)(?![\p{L}\p{N}])/giu;
+  /(?<![\p{L}\p{N}])(affordable|aged?|attainable|available|bargain|cheap|contract(?:s|ed|ual)?|feasible|guaranteed|injur(?:y|ies|ed)|obtainable|profit(?:s|able)?|realistic|resale|teenager|unavailable|valuation|valued|veteran|wages?|willing|unwilling|youngster)(?![\p{L}\p{N}])/giu;
 
 const NUMBERS = /\d[\d,]*(?:\.\d+)?/g;
 

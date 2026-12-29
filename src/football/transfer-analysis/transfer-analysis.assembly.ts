@@ -270,6 +270,7 @@ function recommendation(
     competitiveContext,
     feasibility,
     ranking,
+    preference,
   }: RankedPlayer,
   index: number,
 ): RankedRecommendation {
@@ -307,6 +308,7 @@ function recommendation(
         statement: reasonStatement(code, feasibility),
       })),
     },
+    recruitmentPreference: preference,
   };
 }
 
@@ -587,6 +589,7 @@ function limitations(
           `${truncationStatement(pool)} The recommendations are the best of the players considered, not of every eligible player.`,
       ],
     ],
+    ['configured_recruitment_preference', preferenceCaveats(selected)],
   ];
 
   return [
@@ -597,9 +600,7 @@ function limitations(
     },
     {
       code: 'no_contract_wage_valuation_or_availability_data',
-      message: quotesRecruitmentEvidence(selected)
-        ? 'The match data holds no contract, wage, age, valuation, injury or transfer availability information, and none is inferred. Fee estimates and reports quoted under feasibility come from separately recorded sources.'
-        : 'No contract, wage, age, valuation, injury or transfer availability data is held, and none is inferred.',
+      message: recordedEvidenceMessage(selected),
     },
     {
       code: 'ingested_matches_not_full_season',
@@ -611,6 +612,41 @@ function limitations(
 
       return message ? [{ code, message: bounded(message) }] : [];
     }),
+  ];
+}
+
+function recordedEvidenceMessage(selected: readonly RankedPlayer[]): string {
+  const quoted = [
+    quotesRecruitmentEvidence(selected) &&
+      'Fee estimates and reports quoted under feasibility come from separately recorded sources.',
+    selected.some(({ preference }) => preference.age.evidence.length > 0) &&
+      'Ages are calculated from separately recorded dates of birth.',
+  ].filter((part) => part !== false);
+
+  return quoted.length > 0
+    ? `The match data holds no contract, wage, age, valuation, injury or transfer availability information, and none is inferred. ${quoted.join(' ')}`
+    : 'No contract, wage, age, valuation, injury or transfer availability data is held, and none is inferred.';
+}
+
+/** Said once for the list, and only where a profile could adjust it. */
+function preferenceCaveats(
+  selected: readonly RankedPlayer[],
+): (string | false)[] {
+  const preference = selected.at(0)?.preference;
+
+  if (!preference?.profile?.enabled) {
+    return [];
+  }
+
+  const unknown = selected
+    .filter((item) => item.preference.age.status === 'unknown')
+    .map((item) => item.candidate.name)
+    .join(', ');
+
+  return [
+    `The order within each tier is adjusted by at most ${preference.adjustment.limitPoints} points either way for the configured profile "${preference.profile.name}".`,
+    ...preference.limitations,
+    unknown !== '' && `Age unknown, and so not adjusted: ${unknown}.`,
   ];
 }
 

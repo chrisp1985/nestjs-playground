@@ -16,8 +16,8 @@ import {
 } from '../../../../test/support/recruitment-evidence.fixtures.js';
 import { CompetitiveContextAssessmentService } from '../competitive-context/competitive-context-assessment.service.js';
 import type { RecommendationObservedClub } from '../transfer-analysis.dto.js';
+import { MAX_CITED_RECORDS } from './transfer-feasibility.rules.js';
 import {
-  MAX_CITED_RECORDS,
   TransferFeasibilityService,
   type TransferFeasibilityInput,
 } from './transfer-feasibility.service.js';
@@ -347,6 +347,30 @@ describe('TransferFeasibilityService', () => {
           { recordId: 'old', use: 'superseded' },
           { recordId: 'transfer-1', use: 'used' },
         ],
+      });
+    });
+
+    it.each(['permanent', 'loan', 'not_stated'] as const)(
+      'counts a recent move of type %s',
+      (type) => {
+        expect(signalOf(completedTransfer({ type })).status).toBe(
+          'recent_transfer',
+        );
+      },
+    );
+
+    it('does not rely on a record dated after the assessment', () => {
+      expect(
+        signalOf(
+          completedTransfer({
+            completedDate: '2026-12-02',
+            asOfDate: '2026-12-02',
+          }),
+        ),
+      ).toMatchObject({
+        status: 'unknown',
+        reason: 'no_current_evidence',
+        evidence: [{ use: 'future_dated' }],
       });
     });
 

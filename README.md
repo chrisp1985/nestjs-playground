@@ -549,7 +549,7 @@ A pooled player is scored for every requested role they started in, and listed o
 
 ### Ranking policy
 
-`recruitment_priority_tiers` 1.0.0 (`recruitment-ranking.policy.ts`) orders players by tier first:
+`recruitment_priority_tiers` 1.1.0 (`recruitment-ranking.policy.ts`) orders players by tier first:
 
 | Tier                         | Who                                                                                                                                                                                         |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -557,9 +557,44 @@ A pooled player is scored for every requested role they started in, and listed o
 | `needs_review`               | The fee is unknown or overlaps the maximum, one of several possible last clubs is excluded, or records conflict                                                                              |
 | `documented_adverse_signals` | A material sporting step down, a rivalry, a recent transfer, a materially lower reputation, reported unavailability, or (advisory mode) a fee estimate above the maximum |
 
-Within a tier the order is suitability score, evidence confidence, minutes, then player ID. It's an uncalibrated heuristic. It never changes the suitability score, so a player can rank below someone with a lower one, and `ranking.reasons` says why. Missing evidence is never an adverse signal, and "no identified barrier" doesn't mean a transfer is feasible.
+Within a tier the order is ranking score, suitability score, evidence confidence, minutes, then player ID. The ranking score is the suitability score plus the adjustment of the club's [recruitment profile](#club-recruitment-profiles); without one the two are the same. It's an uncalibrated heuristic. It never changes the suitability score, so a player can rank below someone with a lower one, and `ranking.reasons` says why. Missing evidence is never an adverse signal, and "no identified barrier" doesn't mean a transfer is feasible.
 
 The list is never padded. If it's short, `shortfall.causes` keeps policy exclusions apart from missing football evidence.
+
+Results stored under 1.0.0, which had no recruitment profiles, stay valid and are still checked against their own order.
+
+### Club recruitment profiles
+
+A profile says which player ages a club is *assumed* to prefer. **It's something you configure, not a verified strategy of the club**, and none is included. Point `RECRUITMENT_PROFILES_FILE` at a JSON file like this (the values show the format only):
+
+```json
+{
+  "formatVersion": 1,
+  "profiles": [
+    {
+      "profileId": "example-profile",
+      "version": "1",
+      "clubId": "<club id>",
+      "name": "Example profile",
+      "enabled": true,
+      "agePreference": {
+        "preferredMinAge": 20,
+        "preferredMaxAge": 24,
+        "strength": 0.5,
+        "rationale": "resale_proxy"
+      }
+    }
+  ]
+}
+```
+
+- `strength` (0.1–1) sets the limit: at 1 it's 5 points on the 0–100 suitability scale, at 0.5 it's 2.5. A player in the preferred range gets the full limit added. Each year outside takes half of it off, so two years outside is neutral and four or more is the full deduction.
+- The points only change the order **within a tier**. The suitability score, tiers and exclusions stay as they are, and nobody is left out for their age.
+- An unknown age gets no adjustment. That still puts the player behind an equal one of a preferred age, and ahead of one well outside the range.
+- `rationale` (`resale_proxy`, `experience` or `not_stated`) changes the wording, not the points. Age is only ever a proxy for resale potential: no future price, fee or probability is estimated.
+- A club without a profile, or with `"enabled": false`, is ranked exactly as before.
+
+Each recommendation has a `recruitmentPreference` block with the profile as it was configured, the age and its evidence, and the adjustment with its reason. The LLM gets the same facts to explain and can't change them. The file is read at startup, and the app won't start if it's invalid. A club ID that doesn't exist isn't reported: that profile just never applies. Like the tiers, the 5 points and the two years are uncalibrated heuristics.
 
 ### Search performance
 
@@ -600,7 +635,7 @@ Almost all of it is aggregating every metric of every player in scope, in memory
 
 ### Recruitment evidence
 
-**No evidence is included, and no provider is connected.** PitchAPI match data has no fees, rivalries, reputations, completed transfers or availability, so all of these are `unknown` until you record some. Enter only facts you can attribute: every record needs a `source`, a checkable `reference` and an `asOfDate`. Point `RECRUITMENT_EVIDENCE_FILE` at a JSON file like this (the values show the format only):
+**No evidence is included, and no provider is connected.** PitchAPI has no fees, rivalries, reputations, completed transfers, availability or dates of birth, so all of these are `unknown` until you record some. Enter only facts you can attribute: every record needs a `source`, a checkable `reference` and an `asOfDate`. Point `RECRUITMENT_EVIDENCE_FILE` at a JSON file like this (the values show the format only):
 
 ```json
 {
@@ -621,11 +656,38 @@ Almost all of it is aggregating every metric of every player in scope, in memory
   "reputationMethodologies": [],
   "reputationAssessments": [],
   "completedTransfers": [],
-  "availabilityReports": []
+  "availabilityReports": [],
+  "datesOfBirth": [
+    {
+      "recordId": "dob-1",
+      "source": "<publisher>",
+      "reference": "<URL or citation>",
+      "asOfDate": "2026-11-01",
+      "playerId": "<player id>",
+      "dateOfBirth": "YYYY-MM-DD"
+    }
+  ]
 }
 ```
 
+`datesOfBirth` can be left out, so older files still load. The age is counted in completed years on the day of the assessment (UTC); somebody born on 29 February turns a year older on 1 March in other years. A source's newer record replaces its own older one, but if two sources give different dates the age is `unknown`, even if both would give the same age.
+
 The other records are described in `recruitment-evidence.types.ts`. In the file, a reputation score names its methodology by `methodologyId` and `methodologyVersion`, and only scores with the same methodology are compared. Don't enter a market valuation as a fee estimate: it's a different figure. The file is read at startup, and the app won't start if it's invalid. To use a provider instead, bind another `RecruitmentEvidenceSource` in `TransferAnalysisModule`.
+
+#### What PitchAPI can and can't provide
+
+Checked in December 2026 against its [OpenAPI file](https://pitchapi.dev/openapi.json), its [docs](https://pitchapi.dev/llms-full.txt) and the match data stored here, without calling the API:
+
+- **Dates of birth: no.** `GET /players/{id}` returns names, shirt number, position, country code and image. No endpoint has a date of birth or an age.
+- **Transfers: no.** Its [site](https://pitchapi.dev/football-data-api) says it has none. A player appearing for another club isn't proof of a transfer or its date, so none is inferred.
+
+To fill these at scale:
+
+1. Pick a licensed provider that has both, and check that its terms allow storing them.
+2. Map its player and club IDs to the PitchAPI ones in a table. Never match on name alone; send uncertain matches to a person.
+3. Ingest in a separate batch job, like the league results, into append-only tables that keep the source, reference and `asOfDate` of every record. Keep conflicting records rather than picking a winner.
+4. Serve them through a `RecruitmentEvidenceSource` that reads the tables by player and club ID. It's already asked once per analysis, for everybody at once.
+5. Track what share of pooled players has a usable date of birth. When only some do, a profile partly rewards being documented.
 
 `db/recruitment-evidence/rivalries.json` is an optional starting point, off by default. It holds one rivalry, Arsenal and Tottenham, from [Arsenal.com](https://www.arsenal.com/feature/20.-spurs-beaten-on-their-first-visit-abRgL0w1Vifg). Its `asOfDate` is the date shown above the article's headline. Manchester City and Manchester United aren't in it, because the date of [the source](https://www.mancity.com/news/mens/psychology-manchester-derby-63851900) couldn't be verified. Without `RECRUITMENT_EVIDENCE_FILE` every rivalry is unknown.
 
@@ -664,6 +726,7 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `TRANSFER_ANALYSIS_POOL_LIMIT` | no                         | `50`                    | Most players considered for each recruitment role, 1–50, see [Transfer analysis](#transfer-analysis) |
 | `TRANSFER_ANALYSIS_NARRATIVE` | no                          | `true`                  | Let the LLM explain the finished list; `false` uses the application's own text |
 | `RECRUITMENT_EVIDENCE_FILE` | no                            |                         | JSON file of sourced recruitment evidence, see [Transfer feasibility](#transfer-feasibility); without it that evidence is reported as unknown |
+| `RECRUITMENT_PROFILES_FILE` | no                            |                         | JSON file of configured club recruitment profiles, see [Club recruitment profiles](#club-recruitment-profiles); without it no preference is applied |
 | `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
 | `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |

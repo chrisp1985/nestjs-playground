@@ -97,6 +97,23 @@ export function exactObject<K extends string>(
   return record as Record<K, unknown>;
 }
 
+/** The required fields, and those of the optional ones the value has. */
+export function withPresent<R extends string, O extends string>(
+  value: unknown,
+  required: readonly R[],
+  optional: readonly O[],
+): (R | O)[] {
+  return [
+    ...required,
+    ...optional.filter(
+      (key) =>
+        typeof value === 'object' &&
+        value !== null &&
+        Object.hasOwn(value, key),
+    ),
+  ];
+}
+
 /**
  * An array of `min` to `max` items, each read by `item`. Null if the array
  * or any item is invalid; every problem is reported.

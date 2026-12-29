@@ -77,6 +77,10 @@ import {
 import { RECRUITMENT_EVIDENCE_LIMITS } from './recruitment-evidence/recruitment-evidence.file.js';
 import { performanceMetricUnitOf } from './performance-metric-units.js';
 import {
+  checkRecruitmentPreference,
+  recruitmentPreference,
+} from './recruitment-preference/recruitment-preference.validation.js';
+import {
   checkRankingOrder,
   checkSelection,
   recommendationRanking,
@@ -97,6 +101,7 @@ import {
   textList,
   TRANSFER_ANALYSIS_LIMITS,
   unique,
+  withPresent,
 } from './transfer-analysis.validation-primitives.js';
 import {
   assessMetricEvidence,
@@ -138,6 +143,8 @@ export {
  *   follow from its own standings;
  * - a feasibility finding that does not follow from the policy and the
  *   evidence it quotes;
+ * - an age or preference adjustment that does not follow from the profile and
+ *   the evidence it quotes;
  * - a ranking tier, order or pool count that does not follow from the ranking
  *   policy, or a player whom the requested policy excludes;
  * - more recommendations than requested, or fewer without a reason.
@@ -677,6 +684,10 @@ function checkRecommendations(
       issues.push(`${field}.ranking needs the recruitment summary`);
     }
 
+    if (!item.ranking && item.recruitmentPreference) {
+      issues.push(`${field}.recruitmentPreference needs a ranking`);
+    }
+
     // Older results are in score order; the others by the ranking policy.
     if (
       !allRanked &&
@@ -748,6 +759,20 @@ function checkRecommendations(
       );
     }
 
+    if (item.recruitmentPreference) {
+      checkRecruitmentPreference(
+        item.recruitmentPreference,
+        {
+          clubId: criteria.clubId,
+          playerId: item.player.playerId,
+          suitabilityScore: item.suitability.score,
+          assessedOn: item.feasibility?.assessedOn,
+        },
+        `${field}.recruitmentPreference`,
+        issues,
+      );
+    }
+
     if (item.feasibility) {
       checkFeasibility(
         item.feasibility,
@@ -764,23 +789,6 @@ function checkRecommendations(
       );
     }
   });
-}
-
-/** The required fields, and those of the optional ones the value has. */
-function withPresent<R extends string, O extends string>(
-  value: unknown,
-  required: readonly R[],
-  optional: readonly O[],
-): (R | O)[] {
-  return [
-    ...required,
-    ...optional.filter(
-      (key) =>
-        typeof value === 'object' &&
-        value !== null &&
-        Object.hasOwn(value, key),
-    ),
-  ];
 }
 
 /** The context must be about this request's club and this player's club. */
@@ -1475,6 +1483,7 @@ function recommendation(
       'competitiveContext',
       'feasibility',
       'ranking',
+      'recruitmentPreference',
     ] as const),
     issues,
   );
@@ -1549,6 +1558,13 @@ function recommendation(
   const ranking = Object.hasOwn(record, 'ranking')
     ? recommendationRanking(record.ranking, `${field}.ranking`, issues)
     : undefined;
+  const preference = Object.hasOwn(record, 'recruitmentPreference')
+    ? recruitmentPreference(
+        record.recruitmentPreference,
+        `${field}.recruitmentPreference`,
+        issues,
+      )
+    : undefined;
 
   if (statistics) {
     unique(
@@ -1574,7 +1590,8 @@ function recommendation(
     uncertainties &&
     context !== null &&
     feasibility !== null &&
-    ranking !== null
+    ranking !== null &&
+    preference !== null
     ? {
         rank,
         player: { playerId: player.playerId, name: player.name },
@@ -1592,6 +1609,7 @@ function recommendation(
         ...(context && { competitiveContext: context }),
         ...(feasibility && { feasibility }),
         ...(ranking && { ranking }),
+        ...(preference && { recruitmentPreference: preference }),
       }
     : null;
 }

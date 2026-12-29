@@ -25,27 +25,60 @@ import {
  *   1. Tier (RANKING_TIERS). One documented adverse signal is enough for the
  *      last tier, whatever else is known: signals are not weighed against
  *      each other, nor against the score.
- *   2. Within a tier: suitability score, evidence confidence, observed
- *      minutes, then player id by code unit, so that the order is total and
- *      repeatable.
+ *   2. Within a tier: ranking score, suitability score, evidence confidence,
+ *      observed minutes, then player id by code unit, so that the order is
+ *      total and repeatable. The ranking score is the suitability score plus
+ *      the bounded adjustment of the club's configured recruitment profile
+ *      (recruitment-preference/recruitment-preference.rules.ts); without an
+ *      enabled profile or a known age the two are the same.
  *
  * Missing evidence is never an adverse signal. It matters only where the
  * request asks a question that it leaves open: an unknown fee needs review
  * when a maximum was requested, and is ignored otherwise. Unknown rivalry,
  * reputation, availability or transfer history never changes a tier.
  *
+ * A preference can therefore neither lift a restriction nor move anybody to
+ * another tier, whatever its strength, and an age excludes nobody.
+ *
  * The tier never changes the suitability score, so a player may be ranked
  * below one with a lower score; `ranking.reasons` says why.
  *
  * Change the version with any change to these rules, so that a stored result
- * can be traced to the rules that ordered it.
+ * can be traced to the rules that ordered it. Add the version it replaces to
+ * PREVIOUS_VERSIONS as long as its results can still be checked.
+ *
+ *   1.0.0  Tiers, without recruitment preferences.
+ *   1.1.0  Adds the preference adjustment within a tier.
  */
 export const RECRUITMENT_RANKING_POLICY = {
   id: 'recruitment_priority_tiers',
-  version: '1.0.0',
+  version: '1.1.0',
   description:
-    'Players are ordered by tier: no identified barrier, then needs review, then documented adverse signals. Within a tier the order is suitability score, evidence confidence, observed minutes, then player id. The tiers are an uncalibrated heuristic and leave the suitability score unchanged.',
+    'Players are ordered by tier: no identified barrier, then needs review, then documented adverse signals. Within a tier the order is suitability score, plus a bounded adjustment where a recruitment profile is configured for the club, then evidence confidence, observed minutes and player id. The tiers and the adjustment are uncalibrated heuristics and leave the suitability score unchanged.',
 } as const;
+
+const PREVIOUS_VERSIONS: readonly string[] = ['1.0.0'];
+
+/**
+ * What a policy version applied beyond the tiers, which are the same in all
+ * of them. Null for a version these rules cannot check.
+ */
+export function rankingPolicyFeatures(
+  policyId: string,
+  policyVersion: string,
+): { preference: boolean } | null {
+  if (policyId !== RECRUITMENT_RANKING_POLICY.id) {
+    return null;
+  }
+
+  if (policyVersion === RECRUITMENT_RANKING_POLICY.version) {
+    return { preference: true };
+  }
+
+  return PREVIOUS_VERSIONS.includes(policyVersion)
+    ? { preference: false }
+    : null;
+}
 
 export type Restriction = 'excluded_selling_club' | 'above_fee_cap';
 
@@ -126,6 +159,9 @@ export function assessRanking({
 
 export interface RankingKey {
   tier: RankingTier;
+  /** The suitability score with any preference adjustment. */
+  rankingScore: number;
+  /** The suitability score itself. */
   score: number;
   confidence: ConfidenceLevel;
   minutes: number;
@@ -136,6 +172,7 @@ export interface RankingKey {
 export function compareRankingKeys(a: RankingKey, b: RankingKey): number {
   return (
     RANKING_TIERS.indexOf(a.tier) - RANKING_TIERS.indexOf(b.tier) ||
+    b.rankingScore - a.rankingScore ||
     b.score - a.score ||
     // CONFIDENCE_LEVELS is listed from high to low.
     CONFIDENCE_LEVELS.indexOf(a.confidence) -

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   availabilityReport,
   completedTransfer,
+  dateOfBirth,
   feeEstimate,
   METHODOLOGY,
   reputation,
@@ -35,6 +36,7 @@ function file(overrides: Record<string, unknown> = {}) {
     reputationAssessments: [fileScore],
     completedTransfers: [completedTransfer()],
     availabilityReports: [availabilityReport()],
+    datesOfBirth: [dateOfBirth()],
     ...overrides,
   };
 }
@@ -45,6 +47,7 @@ const parsed = {
   reputationAssessments: [reputation()],
   completedTransfers: [completedTransfer()],
   availabilityReports: [availabilityReport()],
+  datesOfBirth: [dateOfBirth()],
 };
 
 describe('parseRecruitmentEvidenceFile', () => {
@@ -52,7 +55,36 @@ describe('parseRecruitmentEvidenceFile', () => {
     expect(parseRecruitmentEvidenceFile(file())).toEqual(parsed);
   });
 
+  it('reads a file made before dates of birth could be recorded', () => {
+    const { datesOfBirth: _none, ...older } = file();
+
+    expect(parseRecruitmentEvidenceFile(older)).toEqual({
+      ...parsed,
+      datesOfBirth: [],
+    });
+  });
+
   it.each<[string, Record<string, unknown>, RegExp]>([
+    [
+      'an unattributed date of birth',
+      { datesOfBirth: [dateOfBirth({ reference: '' })] },
+      /reference must be a non-empty string/,
+    ],
+    [
+      'an impossible date of birth',
+      { datesOfBirth: [dateOfBirth({ dateOfBirth: '2003-02-29' })] },
+      /dateOfBirth must be a date/,
+    ],
+    [
+      'a date of birth with a mistyped year',
+      { datesOfBirth: [dateOfBirth({ dateOfBirth: '2023-05-01' })] },
+      /must give an age from 10 to 60/,
+    ],
+    [
+      'an age in place of a date of birth',
+      { datesOfBirth: [{ ...dateOfBirth(), dateOfBirth: 23 }] },
+      /dateOfBirth must be a date/,
+    ],
     ['another format', { formatVersion: 2 }, /formatVersion must be 1/],
     ['an unknown section', { budgets: [] }, /unsupported fields: budgets/],
     [

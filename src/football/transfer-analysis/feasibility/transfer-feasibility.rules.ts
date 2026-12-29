@@ -59,6 +59,22 @@ export function used<T extends { use: EvidenceUse }>(items: readonly T[]): T[] {
 
 // --- Citing evidence ---------------------------------------------------------
 
+/** Records of one kind quoted per player or club. */
+export const MAX_CITED_RECORDS = 10;
+
+/** A stable order, whatever order the source returned. */
+export function mostRecentFirst<T extends EvidenceProvenance>(
+  records: readonly T[],
+): T[] {
+  // By code unit, so the order does not depend on the locale.
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+  return records.toSorted(
+    (a, b) =>
+      compare(b.asOfDate, a.asOfDate) || compare(a.recordId, b.recordId),
+  );
+}
+
 /**
  * A source's latest record replaces its earlier ones, so a source that
  * changed its mind does not conflict with itself. Different sources stand

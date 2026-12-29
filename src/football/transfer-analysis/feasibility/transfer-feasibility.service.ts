@@ -33,6 +33,8 @@ import {
   citeTransfers,
   feeFinding,
   laterDocumentedClubIds,
+  MAX_CITED_RECORDS,
+  mostRecentFirst,
   policyFlags,
   policyStatus,
   recentTransferFinding,
@@ -58,9 +60,6 @@ export interface TransferFeasibilityInput {
   /** May cover other players and clubs too. */
   evidence: RecruitmentEvidence;
 }
-
-/** Records of one kind quoted per player or club, the most recent first. */
-export const MAX_CITED_RECORDS = 10;
 
 /**
  * Assesses one transfer against the requested policy and the evidence held.
@@ -146,13 +145,7 @@ function citeEvidence(
   const recent = <T extends EvidenceProvenance>(items: readonly T[]): T[] => {
     truncated ||= items.length > MAX_CITED_RECORDS;
 
-    // A stable order, whatever order the source returned.
-    return items
-      .toSorted(
-        (a, b) =>
-          compare(b.asOfDate, a.asOfDate) || compare(a.recordId, b.recordId),
-      )
-      .slice(0, MAX_CITED_RECORDS);
+    return mostRecentFirst(items).slice(0, MAX_CITED_RECORDS);
   };
   const reputationOf = (clubId: string | undefined) =>
     recent(
@@ -493,9 +486,4 @@ function clubNames({
 
 function gbp(amount: number): string {
   return `£${amount.toLocaleString('en-GB')}`;
-}
-
-/** By code unit, so the order does not depend on the locale. */
-function compare(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }

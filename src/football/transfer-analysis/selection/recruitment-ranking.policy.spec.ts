@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   assessRanking,
   compareRankingKeys,
+  RECRUITMENT_RANKING_POLICY,
+  rankingPolicyFeatures,
   restrictionOf,
   type RankingKey,
 } from './recruitment-ranking.policy.js';
@@ -133,11 +135,52 @@ describe('restrictionOf', () => {
   });
 });
 
+describe('rankingPolicyFeatures', () => {
+  it('knows the current and the previous version, and no other', () => {
+    const { id, version } = RECRUITMENT_RANKING_POLICY;
+
+    expect(rankingPolicyFeatures(id, version)).toEqual({ preference: true });
+    expect(rankingPolicyFeatures(id, '1.0.0')).toEqual({ preference: false });
+    expect(rankingPolicyFeatures(id, '9.0.0')).toBeNull();
+    expect(rankingPolicyFeatures('another', version)).toBeNull();
+  });
+});
+
 describe('compareRankingKeys', () => {
+  it('orders by ranking score within a tier only, then by the score itself', () => {
+    const key = (
+      playerId: string,
+      tier: RankingKey['tier'],
+      score: number,
+      rankingScore: number,
+    ): RankingKey => ({
+      playerId,
+      tier,
+      score,
+      rankingScore,
+      confidence: 'medium',
+      minutes: 900,
+    });
+    const expected = [
+      key('a', 'no_identified_barrier', 62, 67),
+      key('b', 'no_identified_barrier', 66, 66),
+      key('c', 'no_identified_barrier', 61, 66),
+      // The largest raise does not leave the tier.
+      key('d', 'needs_review', 100, 105),
+      key('e', 'documented_adverse_signals', 100, 105),
+    ];
+
+    expect(expected.toReversed().toSorted(compareRankingKeys)).toEqual(
+      expected,
+    );
+  });
+
   it('orders by tier, score, confidence, minutes and then player id', () => {
     const key = (overrides: Partial<RankingKey>): RankingKey => ({
       tier: 'no_identified_barrier',
       score: 50,
+      // As without a preference.
+      rankingScore: overrides.score ?? 50,
       confidence: 'medium',
       minutes: 900,
       playerId: 'b',

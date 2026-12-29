@@ -1,10 +1,15 @@
 import type { RecruitmentEvidence } from '../../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.service.js';
+import type {
+  AgePreference,
+  ClubRecruitmentProfile,
+} from '../../src/football/transfer-analysis/recruitment-preference/club-recruitment-profile.js';
 import {
   noRecruitmentEvidence,
   type AvailabilityReport,
   type ClubReputationAssessment,
   type ClubRivalry,
   type CompletedTransfer,
+  type PlayerDateOfBirth,
   type RecruitmentEvidenceRecords,
   type TransferFeeEstimate,
 } from '../../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.types.js';
@@ -92,6 +97,40 @@ export function availabilityReport(
     playerId: 'p_1',
     availability: 'reported_available',
     summary: 'Made up for tests.',
+    ...overrides,
+  };
+}
+
+export function dateOfBirth(
+  overrides: Partial<PlayerDateOfBirth> = {},
+): PlayerDateOfBirth {
+  return {
+    recordId: 'dob-1',
+    ...origin,
+    playerId: 'p_1',
+    dateOfBirth: '2003-05-01',
+    ...overrides,
+  };
+}
+
+/** At full strength for ages 20 to 24. */
+export function recruitmentProfile(
+  overrides: Partial<Omit<ClubRecruitmentProfile, 'agePreference'>> = {},
+  agePreference: Partial<AgePreference> = {},
+): ClubRecruitmentProfile {
+  return {
+    profileId: 'synthetic-profile',
+    version: '1',
+    clubId: 'c_target',
+    name: 'Synthetic Profile',
+    enabled: true,
+    agePreference: {
+      preferredMinAge: 20,
+      preferredMaxAge: 24,
+      strength: 1,
+      rationale: 'resale_proxy',
+      ...agePreference,
+    },
     ...overrides,
   };
 }

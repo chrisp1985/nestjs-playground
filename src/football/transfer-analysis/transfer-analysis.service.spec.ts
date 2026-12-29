@@ -46,12 +46,19 @@ import { storedLeague } from '../../../test/support/competitive-context.fixtures
 import {
   availabilityReport,
   completedTransfer,
+  dateOfBirth,
   feeEstimate,
+  recruitmentProfile,
   rivalry,
 } from '../../../test/support/recruitment-evidence.fixtures.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
 import { DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS } from './feasibility/transfer-feasibility.thresholds.js';
+import type { ClubRecruitmentProfile } from './recruitment-preference/club-recruitment-profile.js';
+import {
+  ConfiguredClubRecruitmentProfileSource,
+  type ClubRecruitmentProfileSource,
+} from './recruitment-preference/club-recruitment-profile.source.js';
 import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import type { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
@@ -491,6 +498,9 @@ function setup(
     findLeagueResults?: LeagueResultsReadRepository['findLeagueResults'];
     evidence?: Partial<RecruitmentEvidenceRecords>;
     findEvidence?: RecruitmentEvidenceSource['findEvidence'];
+    /** No club has a recruitment profile unless a test configures one. */
+    profiles?: ClubRecruitmentProfile[];
+    findProfile?: ClubRecruitmentProfileSource['findProfile'];
   } = {},
 ) {
   // No league results are stored unless a test provides them.
@@ -615,6 +625,9 @@ function setup(
     new CompetitiveContextAssessmentService(),
     new RecruitmentEvidenceService({ findEvidence }),
     new TransferFeasibilityService(DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS),
+    options.findProfile
+      ? { findProfile: options.findProfile }
+      : new ConfiguredClubRecruitmentProfileSource(options.profiles),
     new RecommendationNarrativeService(agent, options.narrative !== undefined),
     { ...DEFAULT_TRANSFER_ANALYSIS_EXECUTION_LIMITS, ...options.limits },
     options.structuredOutput,
@@ -940,7 +953,7 @@ describe('candidate selection phase', () => {
       role: { position: 'striker', description: 'Leads the line.' },
       ranking: {
         policyId: 'recruitment_priority_tiers',
-        policyVersion: '1.0.0',
+        policyVersion: '1.1.0',
         tier: 'no_identified_barrier',
       },
     });
@@ -1491,6 +1504,385 @@ describe('assessment of the full pool', () => {
   });
 });
 
+describe('recent transfers in the ranking', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      now: new Date('2026-12-01T10:00:00Z'),
+      toFake: ['Date'],
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['on the last day of the window', '2025-12-01', 'recent_transfer', 5],
+    ['a day before it', '2025-11-30', 'no_adverse_signal_identified', 1],
+  ])(
+    'ranks the best player with a move %s',
+    async (_label, completedDate, reason, rank) => {
+      const { result } = await setup({
+        evidence: {
+          completedTransfers: [
+            completedTransfer({ playerId: 'p_archer', completedDate }),
+          ],
+        },
+      }).analyse(CLUB_STEPS, draft(), { ...REQUEST, recommendationCount: 5 });
+      const archer = result.recommendations.find(
+        (item) => item.player.playerId === 'p_archer',
+      );
+
+      expect(archer?.rank).toBe(rank);
+      expect(archer?.ranking?.reasons[0].code).toBe(reason);
+    },
+  );
+
+  it('needs review, and is not adverse, when destinations conflict', async () => {
+    const { result } = await setup({
+      evidence: {
+        completedTransfers: [
+          completedTransfer({ playerId: 'p_archer' }),
+          completedTransfer({
+            recordId: 'transfer-2',
+            playerId: 'p_archer',
+            toClubId: 'c_elsewhere',
+          }),
+        ],
+      },
+    }).analyse(CLUB_STEPS, draft(), { ...REQUEST, recommendationCount: 5 });
+
+    expect(result.recommendations.at(-1)).toMatchObject({
+      player: { playerId: 'p_archer' },
+      ranking: {
+        tier: 'needs_review',
+        reasons: [
+          { code: 'conflicting_transfer_records' },
+          { code: 'no_adverse_signal_identified' },
+        ],
+      },
+    });
+  });
+});
+
+describe('club recruitment profiles', () => {
+  const five = { ...REQUEST, recommendationCount: 5 };
+  // Without a preference: archer, tie_a, tie_b, brook, cole.
+  const PLAIN = ['p_archer', 'p_tie_a', 'p_tie_b', 'p_brook', 'p_cole'];
+  const born = (playerId: string, date: string) =>
+    dateOfBirth({ recordId: `dob-${playerId}`, playerId, dateOfBirth: date });
+  // 33, 30 and 22 at the assessment; tie_b and cole are not recorded.
+  const datesOfBirth = [
+    born('p_archer', '1993-05-01'),
+    born('p_tie_a', '1996-05-01'),
+    born('p_brook', '2004-05-01'),
+  ];
+  const young = recruitmentProfile({ clubId: HOME });
+  const experienced = recruitmentProfile(
+    { clubId: HOME, profileId: 'experienced' },
+    { preferredMinAge: 28, preferredMaxAge: 34, rationale: 'experience' },
+  );
+  const suitabilities = (result: TransferAnalysisResult) =>
+    Object.fromEntries(
+      result.recommendations.map((item) => [
+        item.player.playerId,
+        item.suitability,
+      ]),
+    );
+  const preferenceOf = (result: TransferAnalysisResult, playerId: string) =>
+    result.recommendations.find((item) => item.player.playerId === playerId)!
+      .recruitmentPreference!;
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      now: new Date('2026-12-01T10:00:00Z'),
+      toFake: ['Date'],
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each<[string, ClubRecruitmentProfile[]]>([
+    ['without a profile', []],
+    ['with a profile of another club only', [recruitmentProfile()]],
+    ['with a disabled profile', [{ ...young, enabled: false }]],
+  ])('keeps the order %s, whatever the ages', async (_label, profiles) => {
+    const { result } = await setup({
+      evidence: { datesOfBirth },
+      profiles,
+    }).analyse(CLUB_STEPS, draft(), five);
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(ids(result)).toEqual(PLAIN);
+
+    for (const item of result.recommendations) {
+      expect(item.recruitmentPreference?.adjustment).toMatchObject({
+        points: 0,
+        rankingScore: item.suitability.score,
+      });
+    }
+
+    // The age is still reported.
+    expect(preferenceOf(result, 'p_archer').age.years).toBe(33);
+    expect(result.limitations.map((item) => item.code)).not.toContain(
+      'configured_recruitment_preference',
+    );
+  });
+
+  it('orders by the profile of the club, leaving scores alone and everybody in', async () => {
+    const plain = await setup().analyse(CLUB_STEPS, draft(), five);
+    const run = async (profile: ClubRecruitmentProfile) =>
+      (
+        await setup({
+          evidence: { datesOfBirth },
+          profiles: [profile],
+        }).analyse(CLUB_STEPS, draft(), five)
+      ).result;
+    const [forYoung, again, forExperienced] = [
+      await run(young),
+      await run(young),
+      await run(experienced),
+    ];
+
+    for (const result of [forYoung, forExperienced]) {
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(decodeAgain(result)).toEqual(result);
+      expect(ids(result).toSorted()).toEqual(PLAIN.toSorted());
+      expect(suitabilities(result)).toEqual(suitabilities(plain.result));
+      expect(result.limitations.map((item) => item.code)).toContain(
+        'configured_recruitment_preference',
+      );
+    }
+
+    expect(again).toEqual(forYoung);
+    // The older of two identical players falls behind the unknown age.
+    expect(ids(forYoung).indexOf('p_tie_b')).toBeLessThan(
+      ids(forYoung).indexOf('p_tie_a'),
+    );
+    expect(ids(forExperienced).indexOf('p_tie_a')).toBeLessThan(
+      ids(forExperienced).indexOf('p_tie_b'),
+    );
+    expect(preferenceOf(forYoung, 'p_archer').adjustment.points).toBe(-5);
+    expect(preferenceOf(forYoung, 'p_brook').adjustment.points).toBe(5);
+    expect(preferenceOf(forExperienced, 'p_archer').adjustment.points).toBe(5);
+    expect(preferenceOf(forYoung, 'p_cole')).toMatchObject({
+      age: { status: 'unknown', reason: 'no_evidence' },
+      adjustment: { reason: 'age_unknown', points: 0 },
+    });
+  });
+
+  const decodeAgain = (result: TransferAnalysisResult) =>
+    parseTransferAnalysisResult(JSON.parse(JSON.stringify(result)));
+
+  it('never lifts a restriction or a tier', async () => {
+    const { result } = await setup({
+      evidence: {
+        datesOfBirth,
+        feeEstimates: [
+          feeEstimate({
+            playerId: 'p_tie_a',
+            minGbp: 40_000_000,
+            maxGbp: 50_000_000,
+          }),
+        ],
+        // The preferred age, but recently transferred.
+        completedTransfers: [completedTransfer({ playerId: 'p_brook' })],
+      },
+      profiles: [young],
+    }).analyse(CLUB_STEPS, draft(), {
+      ...five,
+      recruitmentPolicy: {
+        maxFeePerPlayerGbp: 20_000_000,
+        budgetEnforcement: 'strict',
+        excludedSellingClubIds: ['c_p_archer'],
+      },
+    });
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    // Archer is excluded by club, tie_a by fee.
+    expect(ids(result)).toEqual(['p_tie_b', 'p_cole', 'p_brook']);
+    expect(result.recommendations[2]).toMatchObject({
+      ranking: { tier: 'documented_adverse_signals' },
+      recruitmentPreference: { adjustment: { points: 5 } },
+    });
+  });
+
+  it('fails, rather than ranking without it, when the profile cannot be read', async () => {
+    await expect(
+      setup({
+        findProfile: async () => {
+          throw new Error('profiles unreachable');
+        },
+      }).analyse(CLUB_STEPS, draft()),
+    ).rejects.toThrow('profiles unreachable');
+  });
+
+  it('gives the LLM the finished facts, and has it raise an unknown age', async () => {
+    let sent = '';
+
+    vi.spyOn(Logger.prototype, 'warn').mockReturnValue();
+
+    const { result } = await setup({
+      evidence: { datesOfBirth: [datesOfBirth[0]] },
+      profiles: [young],
+      narrative: (request) => {
+        sent = request.messages[0].content as string;
+
+        return '{}';
+      },
+    }).analyse(CLUB_STEPS, draft(), five);
+    const { players } = JSON.parse(
+      sent.slice('Facts:\n'.length),
+    ) as ReportFacts;
+    const facts = (playerId: string) =>
+      players.find((item) => item.playerId === playerId)!;
+    const archer = preferenceOf(result, 'p_archer');
+    const texts = facts('p_archer').facts.map((item) => item.text);
+
+    expect(texts).toContain(archer.age.statement);
+    expect(texts).toContain(archer.adjustment.statement);
+    expect(texts).toContain(archer.limitations.join(' '));
+    expect(facts('p_archer').concerns).toEqual([]);
+    expect(facts('p_cole').concerns).toEqual([
+      expect.stringMatching(/^r\d\.preference\.age$/),
+    ]);
+
+    // The application's own texts say the same.
+    const cole = result.recommendations.find(
+      (item) => item.player.playerId === 'p_cole',
+    )!;
+
+    expect(cole.uncertainties[0]).toContain('The age is unknown');
+    expect(cole.explanation).toContain(
+      preferenceOf(result, 'p_cole').adjustment.statement,
+    );
+  });
+
+  describe('validation', () => {
+    const adjusted = async () =>
+      structuredClone(
+        (
+          await setup({
+            evidence: { datesOfBirth },
+            profiles: [young],
+          }).analyse(CLUB_STEPS, draft(), five)
+        ).result,
+      );
+
+    it.each<[string, (result: TransferAnalysisResult) => void, RegExp]>([
+      [
+        'a larger adjustment than the profile gives',
+        (result) => {
+          preferenceOf(result, 'p_cole').adjustment.points = 4;
+        },
+        /adjustment must be/,
+      ],
+      [
+        'an age the evidence does not give',
+        (result) => {
+          preferenceOf(result, 'p_archer').age.years = 22;
+        },
+        /age finding must be/,
+      ],
+      [
+        'an age without evidence',
+        (result) => {
+          preferenceOf(result, 'p_archer').age.evidence = [];
+        },
+        /age finding must be/,
+      ],
+      [
+        "another club's profile",
+        (result) => {
+          for (const item of result.recommendations) {
+            item.recruitmentPreference!.profile!.clubId = 'c_other';
+          }
+        },
+        /profile must be of the requested club/,
+      ],
+      [
+        'different profiles in one list',
+        (result) => {
+          preferenceOf(result, ids(result)[1]).profile!.name = 'Another';
+        },
+        /recruitmentPreference\.profile must be/,
+      ],
+      [
+        'a missing preference',
+        (result) => {
+          delete result.recommendations[1].recruitmentPreference;
+        },
+        /must have a recruitmentPreference/,
+      ],
+      [
+        'the order of the plain scores',
+        (result) => {
+          result.recommendations.sort(
+            (a, b) =>
+              PLAIN.indexOf(a.player.playerId) -
+              PLAIN.indexOf(b.player.playerId),
+          );
+          result.recommendations.forEach((item, index) => {
+            item.rank = index + 1;
+          });
+        },
+        /belongs above the one ranked before it/,
+      ],
+    ])('rejects %s', async (_label, edit, issue) => {
+      const result = await adjusted();
+
+      edit(result);
+
+      expect(() => parseTransferAnalysisResult(result)).toThrow(issue);
+    });
+
+    /** As ranking policy 1.0.0 stored it. */
+    async function stored(): Promise<TransferAnalysisResult> {
+      const { result } = await setup().analyse(CLUB_STEPS, draft(), five);
+      const older = structuredClone(result);
+
+      older.recruitment!.rankingPolicy.version = '1.0.0';
+
+      for (const item of older.recommendations) {
+        item.ranking!.policyVersion = '1.0.0';
+        delete item.recruitmentPreference;
+      }
+
+      return older;
+    }
+
+    it('accepts a result of policy 1.0.0 unchanged, by its own rules', async () => {
+      const older = await stored();
+
+      expect(parseTransferAnalysisResult(older)).toEqual(older);
+
+      older.recommendations.reverse();
+      older.recommendations.forEach((item, index) => {
+        item.rank = index + 1;
+      });
+
+      expect(() => parseTransferAnalysisResult(older)).toThrow(
+        /belongs above the one ranked before it/,
+      );
+    });
+
+    it('rejects a preference that policy 1.0.0 did not have', async () => {
+      const older = await stored();
+
+      older.recommendations[0].recruitmentPreference = preferenceOf(
+        await adjusted(),
+        ids(older)[0],
+      );
+
+      expect(() => parseTransferAnalysisResult(older)).toThrow(
+        /must not have a recruitmentPreference/,
+      );
+    });
+  });
+});
+
 describe('explanation phase', () => {
   /** A valid narrative for whatever facts the LLM was sent. */
   const narrate = (
@@ -1619,6 +2011,13 @@ describe('explanation phase', () => {
       'an unsupported feasibility claim',
       (output) => {
         output.players[0].explanation.text = 'Affordable and willing to join.';
+      },
+    ],
+    [
+      'an age and resale potential nobody recorded',
+      (output) => {
+        output.players[0].explanation.text =
+          'A teenager with resale potential.';
       },
     ],
     [

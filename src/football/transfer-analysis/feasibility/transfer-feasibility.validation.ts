@@ -86,7 +86,11 @@ import {
  * valid when the configured thresholds change.
  */
 
-type Reader<T> = (value: unknown, field: string, issues: string[]) => T | null;
+export type Reader<T> = (
+  value: unknown,
+  field: string,
+  issues: string[],
+) => T | null;
 
 // --- Shape -------------------------------------------------------------------
 
@@ -484,7 +488,7 @@ const reputationScore: Reader<ClubReputationAssessment> = (
 };
 
 /** A record as read by `read`, which has these fields, with its use. */
-function cited<K extends string, T extends EvidenceProvenance>(
+export function cited<K extends string, T extends EvidenceProvenance>(
   fields: readonly K[],
   read: Reader<T>,
 ): Reader<Cited<T>> {
@@ -671,13 +675,13 @@ export function checkFeasibility(
 }
 
 /** A failed lookup is taken at its word, as long as it quotes nothing. */
-function failedLookup({
+export function failedLookup({
   reason,
   evidence,
 }: {
   reason: unknown;
   evidence: readonly unknown[];
-}): OverridingGap | null {
+}): Extract<OverridingGap, 'lookup_failed'> | null {
   return reason === 'lookup_failed' && evidence.length === 0
     ? 'lookup_failed'
     : null;

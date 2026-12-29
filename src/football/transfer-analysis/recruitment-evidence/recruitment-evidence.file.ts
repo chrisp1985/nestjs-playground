@@ -10,7 +10,9 @@ import {
   list,
   text,
   unique,
+  withPresent,
 } from '../transfer-analysis.validation-primitives.js';
+import { ageOn } from './player-age.js';
 import {
   COMPLETED_TRANSFER_TYPES,
   REPORTED_AVAILABILITIES,
@@ -19,6 +21,7 @@ import {
   type ClubRivalry,
   type CompletedTransfer,
   type EvidenceProvenance,
+  type PlayerDateOfBirth,
   type RecruitmentEvidenceRecords,
   type ReputationMethodology,
   type TransferFeeEstimate,
@@ -33,8 +36,11 @@ import {
  *     "formatVersion": 1,
  *     "feeEstimates": [], "rivalries": [],
  *     "reputationMethodologies": [], "reputationAssessments": [],
- *     "completedTransfers": [], "availabilityReports": []
+ *     "completedTransfers": [], "availabilityReports": [],
+ *     "datesOfBirth": []
  *   }
+ *
+ * datesOfBirth may be left out, as it is in files made before it existed.
  *
  * Validated strictly and as a whole: a wrong record is an error, never
  * skipped, so that evidence cannot go missing unnoticed.
@@ -46,6 +52,12 @@ export const RECRUITMENT_EVIDENCE_LIMITS = {
   maxReputationScale: 1_000_000,
   /** Names of sources and methodologies, which statements list. */
   maxNameLength: 150,
+  /**
+   * Age a date of birth may give on the date the source stated it. Far wider
+   * than any professional's, to catch a mistyped year and nothing else.
+   */
+  minAge: 10,
+  maxAge: 60,
 } as const;
 
 const MAX_REPORTED_ISSUES = 10;
@@ -71,11 +83,18 @@ const FILE_FIELDS = [
   'availabilityReports',
 ] as const;
 
+const OPTIONAL_FILE_FIELDS = ['datesOfBirth'] as const;
+
 export function parseRecruitmentEvidenceFile(
   input: unknown,
 ): RecruitmentEvidenceRecords {
   const issues: string[] = [];
-  const file = exactObject(input, 'file', FILE_FIELDS, issues);
+  const file = exactObject(
+    input,
+    'file',
+    withPresent(input, FILE_FIELDS, OPTIONAL_FILE_FIELDS),
+    issues,
+  );
 
   if (!file) {
     throw new InvalidRecruitmentEvidenceError(issues);
@@ -86,7 +105,7 @@ export function parseRecruitmentEvidenceFile(
   }
 
   const records = <T>(
-    field: (typeof FILE_FIELDS)[number],
+    field: (typeof FILE_FIELDS)[number] | (typeof OPTIONAL_FILE_FIELDS)[number],
     read: (value: unknown, field: string, issues: string[]) => T | null,
   ) =>
     list(
@@ -128,6 +147,9 @@ export function parseRecruitmentEvidenceFile(
     ),
     completedTransfers: records('completedTransfers', completedTransfer),
     availabilityReports: records('availabilityReports', availabilityReport),
+    datesOfBirth: Object.hasOwn(file, 'datesOfBirth')
+      ? records('datesOfBirth', playerDateOfBirth)
+      : [],
   };
 
   const recordIds = new Set<string>();
@@ -189,6 +211,12 @@ export const AVAILABILITY_REPORT_FIELDS = [
   'playerId',
   'availability',
   'summary',
+] as const;
+
+export const DATE_OF_BIRTH_FIELDS = [
+  ...PROVENANCE_FIELDS,
+  'playerId',
+  'dateOfBirth',
 ] as const;
 
 export const METHODOLOGY_FIELDS = [
@@ -509,4 +537,40 @@ export function availabilityReport(
   return origin && playerId !== null && availability && summary !== null
     ? { ...origin, playerId, availability, summary }
     : null;
+}
+
+export function playerDateOfBirth(
+  value: unknown,
+  field: string,
+  issues: string[],
+): PlayerDateOfBirth | null {
+  const record = exactObject(value, field, DATE_OF_BIRTH_FIELDS, issues);
+
+  if (!record) {
+    return null;
+  }
+
+  const origin = provenance(record, field, issues);
+  const playerId = requiredId(record.playerId, `${field}.playerId`, issues);
+  const dateOfBirth = isoDate(
+    record.dateOfBirth,
+    `${field}.dateOfBirth`,
+    issues,
+  );
+
+  if (!origin || playerId === null || dateOfBirth === null) {
+    return null;
+  }
+
+  const { minAge, maxAge } = RECRUITMENT_EVIDENCE_LIMITS;
+  const age = ageOn(dateOfBirth, origin.asOfDate);
+
+  if (age < minAge || age > maxAge) {
+    issues.push(
+      `${field}.dateOfBirth must give an age from ${minAge} to ${maxAge} on asOfDate`,
+    );
+    return null;
+  }
+
+  return { ...origin, playerId, dateOfBirth };
 }

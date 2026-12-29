@@ -25,7 +25,7 @@ import {
 import {
   assessRanking,
   compareRankingKeys,
-  RECRUITMENT_RANKING_POLICY,
+  rankingPolicyFeatures,
   restrictionOf,
   type RankingKey,
 } from './recruitment-ranking.policy.js';
@@ -50,8 +50,8 @@ import { budgetEnforcement } from './recruitment-selection.js';
  * whether the tiers, the order and the counts follow from the rules and from
  * each other. Applies only to results that have these fields.
  *
- * The tiers and order are recomputed with the current policy, so they are
- * only checked for results that name its version.
+ * The tiers and order are recomputed, so they are only checked for results
+ * that name a version of the policy whose rules are still known here.
  */
 
 // --- Shape -------------------------------------------------------------------
@@ -530,7 +530,8 @@ export function checkSelection(
     }
   }
 
-  recommendations.forEach(({ ranking, feasibility }, index) => {
+  recommendations.forEach((item, index) => {
+    const { ranking, feasibility, recruitmentPreference } = item;
     const field = `recommendations[${index}]`;
 
     if (!ranking || !feasibility) {
@@ -545,9 +546,27 @@ export function checkSelection(
       `${field}.ranking.policyVersion`,
     );
 
-    if (!isCurrentPolicy(ranking)) {
+    const features = rankingPolicyFeatures(
+      ranking.policyId,
+      ranking.policyVersion,
+    );
+
+    if (!features) {
       return;
     }
+
+    if (features.preference !== (recruitmentPreference !== undefined)) {
+      issues.push(
+        `${field} must ${features.preference ? '' : 'not '}have a recruitmentPreference under ranking policy ${ranking.policyVersion}`,
+      );
+    }
+
+    // One club, and so one profile, for the whole list.
+    expect(
+      recruitmentPreference?.profile,
+      recommendations[0].recruitmentPreference?.profile,
+      `${field}.recruitmentPreference.profile`,
+    );
 
     const expected = assessRanking(feasibility);
 
@@ -581,6 +600,10 @@ export function checkRankingOrder(
 ): void {
   const keys = recommendations.map((item): RankingKey => ({
     tier: item.ranking!.tier,
+    // Absent from results of policy versions without preferences.
+    rankingScore:
+      item.recruitmentPreference?.adjustment.rankingScore ??
+      item.suitability.score,
     score: item.suitability.score,
     confidence: item.evidenceConfidence.level,
     minutes:
@@ -589,7 +612,12 @@ export function checkRankingOrder(
     playerId: item.player.playerId,
   }));
 
-  if (!recommendations.every((item) => isCurrentPolicy(item.ranking!))) {
+  const checkable = recommendations.every(
+    ({ ranking }) =>
+      rankingPolicyFeatures(ranking!.policyId, ranking!.policyVersion) !== null,
+  );
+
+  if (!checkable) {
     return;
   }
 
@@ -600,14 +628,4 @@ export function checkRankingOrder(
       );
     }
   });
-}
-
-function isCurrentPolicy({
-  policyId,
-  policyVersion,
-}: Pick<RecommendationRanking, 'policyId' | 'policyVersion'>): boolean {
-  return (
-    policyId === RECRUITMENT_RANKING_POLICY.id &&
-    policyVersion === RECRUITMENT_RANKING_POLICY.version
-  );
 }

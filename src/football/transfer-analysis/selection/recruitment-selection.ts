@@ -15,6 +15,9 @@ import {
 import type { LeagueStandingsEvidence } from '../competitive-context/league-standings-evidence.service.js';
 import type { TransferFeasibilityAssessment } from '../feasibility/transfer-feasibility.dto.js';
 import type { TransferFeasibilityService } from '../feasibility/transfer-feasibility.service.js';
+import type { ClubRecruitmentProfile } from '../recruitment-preference/club-recruitment-profile.js';
+import type { RecruitmentPreferenceAssessment } from '../recruitment-preference/recruitment-preference.dto.js';
+import { assessRecruitmentPreference } from '../recruitment-preference/recruitment-preference.rules.js';
 import type { RecruitmentEvidence } from '../recruitment-evidence/recruitment-evidence.service.js';
 import type {
   ScoredCandidate,
@@ -57,6 +60,7 @@ export interface AssessedPlayer extends ScoredPlayer {
   observedClub: RecommendationObservedClub;
   competitiveContext: RecommendationCompetitiveContext;
   feasibility: TransferFeasibilityAssessment;
+  preference: RecruitmentPreferenceAssessment;
 }
 
 export interface RankedPlayer extends AssessedPlayer {
@@ -159,7 +163,7 @@ function compareRoles(a: ScoredPlayer, b: ScoredPlayer): number {
   );
 }
 
-/** Context and feasibility of every scored player, before any is selected. */
+/** Context, feasibility and preference of every scored player, before any is selected. */
 export function assessPlayers(
   players: readonly ScoredPlayer[],
   {
@@ -167,6 +171,7 @@ export function assessPlayers(
     club,
     standings,
     evidence,
+    profile,
     competitiveContext,
     feasibility,
   }: {
@@ -174,6 +179,8 @@ export function assessPlayers(
     club: AvailableClubEvidence;
     standings: LeagueStandingsEvidence;
     evidence: RecruitmentEvidence;
+    /** The recruiting club's; null when none is configured. */
+    profile: ClubRecruitmentProfile | null;
     competitiveContext: Pick<CompetitiveContextAssessmentService, 'assess'>;
     feasibility: Pick<TransferFeasibilityService, 'assess'>;
   },
@@ -206,6 +213,12 @@ export function assessPlayers(
         competitiveContext: context,
         evidence,
       }),
+      preference: assessRecruitmentPreference({
+        profile,
+        playerId: candidate.playerId,
+        suitabilityScore: player.scored.suitability.score,
+        evidence,
+      }),
     };
   });
 }
@@ -233,8 +246,9 @@ export function rankPlayers(
     }
   }
 
-  const key = ({ ranking, scored, candidate }: RankedPlayer) => ({
+  const key = ({ ranking, scored, candidate, preference }: RankedPlayer) => ({
     tier: ranking.tier,
+    rankingScore: preference.adjustment.rankingScore,
     score: scored.suitability.score,
     confidence: scored.evidenceConfidence.level,
     minutes: candidate.appearances.minutesPlayed.total ?? 0,
