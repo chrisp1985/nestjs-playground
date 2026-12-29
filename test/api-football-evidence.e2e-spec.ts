@@ -1,0 +1,804 @@
+import 'reflect-metadata';
+
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { ConfigService } from '@nestjs/config';
+import { DataSource } from 'typeorm';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+
+import {
+  ApiFootballRequestBudget,
+  RequestAllowance,
+} from '../src/football/api-football/api-football-request-budget.js';
+import { ApiFootballClient } from '../src/football/api-football/api-football.client.js';
+import { IdentityMappingRepository } from '../src/football/api-football/identity/identity-mapping.repository.js';
+import { IdentitySuggestionService } from '../src/football/api-football/identity/identity-suggestion.service.js';
+import {
+  ApiFootballIngestionService,
+  type IngestionOptions,
+} from '../src/football/api-football/ingestion/api-football-ingestion.service.js';
+import { EvidenceRepository } from '../src/football/api-football/ingestion/evidence.repository.js';
+import {
+  citeTransfers,
+  recentTransferFinding,
+} from '../src/football/transfer-analysis/feasibility/transfer-feasibility.rules.js';
+import { ApiFootballRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/api-football-recruitment-evidence.source.js';
+import { CombinedRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/combined-recruitment-evidence.source.js';
+import { ConfiguredRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/configured-recruitment-evidence.source.js';
+import { noRecruitmentEvidence } from '../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.types.js';
+import {
+  ageFinding,
+  citeDatesOfBirth,
+} from '../src/football/transfer-analysis/recruitment-preference/recruitment-preference.rules.js';
+import { dateOfBirth } from './support/recruitment-evidence.fixtures.js';
+
+/*
+ * Runs against the docker Postgres, in a schema of its own that is created
+ * from the real migrations and dropped afterwards: neither stored data nor
+ * the real request ledger is touched. The provider is a stubbed fetch, and
+ * every name is made up.
+ */
+describe('API-Football evidence (integration)', () => {
+  const schema = `itest_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const today = new Date().toISOString().slice(0, 10);
+  const daysAgo = (days: number) =>
+    new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const migration = () =>
+    readFileSync('db/init/13-api-football-evidence.sql', 'utf8');
+
+  let admin: DataSource;
+  let dataSource: DataSource;
+  let mappings: IdentityMappingRepository;
+  let source: ApiFootballRecruitmentEvidenceSource;
+
+  // --- Provider --------------------------------------------------------------
+
+  const fetchMock = vi.fn();
+  /** Response entries, or a whole answer, by path and query. */
+  let provider: Record<string, unknown[] | (() => Response)>;
+
+  const body = (response: unknown[]) => ({
+    errors: [],
+    paging: { current: 1, total: 1 },
+    response,
+  });
+
+  const profile = (id: number, date: string | null) => ({
+    player: {
+      id,
+      name: 'A. Alpha',
+      firstname: 'Adam',
+      lastname: 'Alpha',
+      birth: { date, place: null, country: null },
+      photo: `https://media.invalid/players/${id}.png`,
+    },
+  });
+
+  const club = (id: number | null, name: string | null = `Club ${id}`) => ({
+    id,
+    name,
+    logo: id === null ? null : `https://media.invalid/teams/${id}.png`,
+  });
+
+  const move = (
+    date: string | null,
+    from: number | null,
+    to: number | null,
+    type: string | null = 'N/A',
+  ) => ({ date, type, teams: { in: club(to), out: club(from) } });
+
+  const history = (id: number, transfers: unknown[]) => ({
+    player: { id, name: 'A. Alpha' },
+    update: '2026-11-01T00:00:00+00:00',
+    transfers,
+  });
+
+  const squad = (id: number, players: [number, string, number | null][]) => ({
+    team: club(id),
+    players: players.map(([playerId, name, number]) => ({
+      id: playerId,
+      name,
+      number,
+    })),
+  });
+
+  // --- Services --------------------------------------------------------------
+
+  class InstantClient extends ApiFootballClient {
+    protected override async wait(): Promise<void> {}
+  }
+
+  function services(dailyLimit = 100) {
+    const config = new ConfigService();
+    vi.stubEnv('API_FOOTBALL_DAILY_REQUEST_LIMIT', String(dailyLimit));
+    const budget = new ApiFootballRequestBudget(dataSource, config);
+    const client = new InstantClient(config, budget);
+
+    return {
+      budget,
+      suggestions: new IdentitySuggestionService(client, mappings),
+      ingestion: new ApiFootballIngestionService(
+        client,
+        budget,
+        new EvidenceRepository(dataSource),
+        mappings,
+      ),
+    };
+  }
+
+  const ingest = (options: Partial<IngestionOptions> = {}, dailyLimit = 100) =>
+    services(dailyLimit).ingestion.ingest({
+      playerIds: null,
+      limit: 5,
+      minAgeHours: 0,
+      allowance: new RequestAllowance(20),
+      dryRun: false,
+      ...options,
+    });
+
+  const approve = (
+    entity: 'player' | 'club',
+    canonicalId: string,
+    providerId: number,
+  ) =>
+    mappings.approve({
+      entity,
+      canonicalId,
+      providerId: String(providerId),
+      reviewedBy: 'Test Reviewer',
+      note: 'Made up for tests.',
+    });
+
+  const evidence = (playerIds = ['p_a']) =>
+    source.findEvidence({ playerIds, clubIds: [] });
+
+  const count = async (table: string): Promise<number> => {
+    const [row] = await dataSource.query(
+      `SELECT COUNT(*)::int AS count FROM ${table}`,
+    );
+
+    return row.count;
+  };
+
+  // --- Setup -----------------------------------------------------------------
+
+  beforeAll(async () => {
+    const connection = {
+      type: 'postgres',
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT),
+      database: process.env.DB_NAME,
+      username: process.env.DB_USER,
+      password: process.env.DB_PASSWORD,
+      synchronize: false,
+    } as const;
+
+    admin = await new DataSource(connection).initialize();
+    await admin.query(`CREATE SCHEMA ${schema}`);
+
+    // Without public in the path, nothing here can reach the real tables.
+    dataSource = await new DataSource({
+      ...connection,
+      extra: { options: `-c search_path=${schema}` },
+    }).initialize();
+    await dataSource.query(
+      readFileSync('db/init/10-football-recruitment.sql', 'utf8'),
+    );
+    await dataSource.query(migration());
+
+    await dataSource.query(`
+      INSERT INTO football_leagues VALUES ('l_1', 'Test League', 'Testland');
+      INSERT INTO football_clubs (club_id, name) VALUES
+        ('t_north', 'North Town'), ('t_south', 'South Town');
+      INSERT INTO football_players (player_id, name) VALUES
+        ('p_a', 'Adam Alpha'), ('p_b', 'Ben Bravo'), ('p_c', 'Carl Charlie'),
+        ('p_d', 'Dan Delta'), ('p_e', 'Eli Echo');
+      INSERT INTO football_matches VALUES
+        ('m_1', 'l_1', '2026/2027', '2026-08-15', 'finished', 't_north', 't_south', 1, 0);
+      INSERT INTO football_team_stats (match_id, club_id) VALUES
+        ('m_1', 't_north'), ('m_1', 't_south');
+      INSERT INTO football_lineups (match_id, player_id, club_id, is_starter, shirt_number) VALUES
+        ('m_1', 'p_a', 't_north', true, '9'), ('m_1', 'p_b', 't_north', true, '4'),
+        ('m_1', 'p_c', 't_north', true, '5'), ('m_1', 'p_d', 't_south', true, '6');
+    `);
+
+    mappings = new IdentityMappingRepository(dataSource);
+    source = new ApiFootballRecruitmentEvidenceSource(dataSource);
+  });
+
+  beforeEach(() => {
+    provider = {};
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (url: string) => {
+      const { pathname, search } = new URL(url);
+      const answer = provider[`${pathname}${search}`];
+
+      if (!answer) {
+        throw new Error(`Unexpected request: ${pathname}${search}`);
+      }
+
+      return typeof answer === 'function'
+        ? answer()
+        : Response.json(body(answer));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubEnv('API_FOOTBALL_API_KEY', 'test-key');
+    vi.stubEnv('API_FOOTBALL_BASE_URL', 'https://football.invalid');
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await dataSource.query(`
+      TRUNCATE football_player_identity_mappings, football_club_identity_mappings,
+        football_player_birth_evidence, football_player_transfer_evidence,
+        football_provider_images, football_provider_requests`);
+  });
+
+  afterAll(async () => {
+    if (dataSource?.isInitialized) {
+      await dataSource.destroy();
+    }
+
+    if (admin?.isInitialized) {
+      await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await admin.destroy();
+    }
+  });
+
+  // --- Tests -----------------------------------------------------------------
+
+  it('applies the migration again without losing anything', async () => {
+    await approve('player', 'p_a', 1);
+    await dataSource.query(migration());
+
+    expect(await count('football_player_identity_mappings')).toBe(1);
+  });
+
+  describe('identity mapping', () => {
+    const suggestPlayers = (searchProfiles = false) =>
+      services().suggestions.suggestPlayers({
+        clubIds: ['t_north'],
+        playerIds: null,
+        searchProfiles,
+        allowance: new RequestAllowance(20),
+        dryRun: false,
+      });
+
+    const suggestClubs = (clubIds: string[], dryRun = false) =>
+      services().suggestions.suggestClubs({
+        clubIds,
+        limit: 5,
+        allowance: new RequestAllowance(20),
+        dryRun,
+      });
+
+    it('suggests a club by name and country, and approves nothing', async () => {
+      provider['/teams?search=north+town'] = [
+        { team: { id: 11, name: 'North Town', country: 'Testland' } },
+        { team: { id: 12, name: 'North Town W', country: 'Testland' } },
+      ];
+
+      const report = await suggestClubs(['t_north']);
+
+      expect(report.suggested).toMatchObject([
+        { canonicalId: 't_north', providerId: '11', status: 'suggested' },
+      ]);
+      expect(await mappings.list('club', ['approved'])).toEqual([]);
+    });
+
+    it('leaves a club ambiguous on its name alone, or with a namesake', async () => {
+      provider['/teams?search=north+town'] = [
+        { team: { id: 11, name: 'North Town', country: 'Elsewhere' } },
+      ];
+      provider['/teams?search=south+town'] = [
+        { team: { id: 21, name: 'South Town', country: 'Testland' } },
+        { team: { id: 22, name: 'South Town FC', country: 'Testland' } },
+      ];
+
+      const report = await suggestClubs(['t_north', 't_south']);
+
+      expect(report.suggested).toEqual([]);
+      expect(report.ambiguous.map(({ providerId }) => providerId)).toEqual([
+        '11',
+        '21',
+        '22',
+      ]);
+    });
+
+    it('sends and writes nothing in a dry run', async () => {
+      const report = await suggestClubs(['t_north'], true);
+
+      expect(report).toMatchObject({ considered: 1, requestsUsed: 0 });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await count('football_club_identity_mappings')).toBe(0);
+    });
+
+    it('needs an approved club before it looks for players', async () => {
+      const report = await suggestPlayers();
+
+      expect(report.unresolved).toHaveLength(3);
+      expect(report.unresolved[0].reason).toContain('no approved mapping');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('suggests, leaves ambiguous and reports players of a squad', async () => {
+      await approve('club', 't_north', 11);
+      provider['/players/squads?team=11'] = [
+        squad(11, [
+          [1, 'A. Alpha', 9],
+          [2, 'B. Bravo', 4],
+          [3, 'Ben Bravo', 14],
+        ]),
+      ];
+
+      const report = await suggestPlayers();
+
+      expect(report.suggested).toMatchObject([
+        {
+          canonicalId: 'p_a',
+          providerId: '1',
+          evidence: {
+            nameMatch: 'initial_and_last_name',
+            sameShirtNumber: true,
+          },
+        },
+      ]);
+      expect(report.ambiguous.map(({ providerId }) => providerId)).toEqual([
+        '2',
+        '3',
+      ]);
+      expect(report.unresolved).toMatchObject([{ canonicalId: 'p_c' }]);
+      expect(report.requestsUsed).toBe(1);
+    });
+
+    it('corroborates somebody who left by a transfer from the club', async () => {
+      await approve('club', 't_north', 11);
+      await approve('player', 'p_a', 1);
+      provider['/players/squads?team=11'] = [];
+      const bravo = { player: { id: 2, name: 'Ben Bravo' } };
+      const charlie = { player: { id: 3, name: 'Carl Charlie' } };
+      provider['/players/profiles?search=bravo'] = [bravo];
+      provider['/players/profiles?search=charlie'] = [charlie];
+      provider['/transfers?player=2'] = [history(2, [move(daysAgo(9), 11, 5)])];
+      provider['/transfers?player=3'] = [history(3, [move(daysAgo(9), 6, 5)])];
+
+      const report = await suggestPlayers(true);
+
+      expect(report.suggested).toMatchObject([{ canonicalId: 'p_b' }]);
+      expect(report.ambiguous).toMatchObject([
+        {
+          canonicalId: 'p_c',
+          evidence: { transferInvolvingObservedClub: false },
+        },
+      ]);
+    });
+
+    it('keeps a rejection when the same pair is found again', async () => {
+      await approve('club', 't_north', 11);
+      provider['/players/squads?team=11'] = [squad(11, [[1, 'A. Alpha', 9]])];
+      await suggestPlayers();
+      await mappings.reject({
+        entity: 'player',
+        canonicalId: 'p_a',
+        providerId: '1',
+        reviewedBy: 'Test Reviewer',
+        note: null,
+      });
+
+      const report = await suggestPlayers();
+
+      expect(report.suggested).toEqual([]);
+      expect(report.unresolved).toContainEqual(
+        expect.objectContaining({
+          canonicalId: 'p_a',
+          reason: expect.stringContaining('rejected'),
+        }),
+      );
+    });
+
+    it('needs a note to approve what nothing corroborates', async () => {
+      await expect(
+        mappings.approve({
+          entity: 'player',
+          canonicalId: 'p_a',
+          providerId: '1',
+          reviewedBy: 'Test Reviewer',
+          note: null,
+        }),
+      ).rejects.toThrow('note');
+    });
+
+    it('refuses a second approval on either side, and unknown ids', async () => {
+      await approve('player', 'p_a', 1);
+
+      await expect(approve('player', 'p_a', 2)).rejects.toThrow('already');
+      await expect(approve('player', 'p_b', 1)).rejects.toThrow('already');
+      await expect(approve('player', 'p_unknown', 3)).rejects.toThrow(
+        'No player',
+      );
+    });
+
+    it('cannot hold an approval without a reviewer, whoever writes it', async () => {
+      await expect(
+        dataSource.query(
+          `INSERT INTO football_player_identity_mappings
+            (provider, provider_player_id, player_id, status)
+          VALUES ('api-football', '1', 'p_a', 'approved')`,
+        ),
+      ).rejects.toThrow('check constraint');
+    });
+  });
+
+  describe('ingestion', () => {
+    beforeEach(async () => {
+      await approve('player', 'p_a', 1);
+      await approve('club', 't_north', 11);
+      await approve('club', 't_south', 21);
+      provider['/players/profiles?player=1'] = [profile(1, '2003-05-01')];
+      provider['/transfers?player=1'] = [
+        history(1, [
+          move(daysAgo(900), 5, 21, 'Loan'),
+          move(daysAgo(40), 21, 11, '€ 10M'),
+        ]),
+      ];
+    });
+
+    it('serves what it stored, under the application ids', async () => {
+      const summary = await ingest();
+
+      expect(summary.players).toMatchObject([
+        { playerId: 'p_a', outcome: 'ingested' },
+      ]);
+      // A date of birth, two transfers, a photo and two badges.
+      expect(summary.records).toEqual({
+        imported: 6,
+        updated: 0,
+        skipped: 0,
+        ambiguous: 0,
+        failed: 0,
+      });
+      expect(summary.requests).toMatchObject({ used: 2, remainingToday: 98 });
+
+      const found = await evidence();
+
+      expect(found.datesOfBirth).toMatchObject([
+        {
+          source: 'API-Football',
+          reference: 'API-Football v3 GET /players/profiles?player=1',
+          asOfDate: today,
+          playerId: 'p_a',
+          dateOfBirth: '2003-05-01',
+        },
+      ]);
+      expect(found.completedTransfers).toMatchObject([
+        {
+          fromClubId: 't_south',
+          toClubId: 't_north',
+          completedDate: daysAgo(40),
+          type: 'not_stated',
+        },
+        { fromClubId: null, toClubId: 't_south', type: 'loan' },
+      ]);
+      // A fee that was paid is no estimate, and images are no evidence.
+      expect(found.feeEstimates).toEqual([]);
+      expect(JSON.stringify(found)).not.toMatch(/10M|media\.invalid/);
+      expect(
+        recentTransferFinding(
+          citeTransfers(found.completedTransfers, today),
+          today,
+          365,
+          null,
+        ).status,
+      ).toBe('recent_transfer');
+    });
+
+    it('changes nothing when it is repeated', async () => {
+      await ingest();
+      const before = await evidence();
+
+      expect((await ingest()).records).toEqual({
+        imported: 0,
+        updated: 0,
+        skipped: 6,
+        ambiguous: 0,
+        failed: 0,
+      });
+      expect(await evidence()).toEqual(before);
+      expect(await count('football_player_transfer_evidence')).toBe(2);
+      expect(await count('football_provider_images')).toBe(3);
+    });
+
+    it('skips players ingested recently, without a request', async () => {
+      await ingest();
+      fetchMock.mockClear();
+
+      const summary = await ingest({ minAgeHours: 24 });
+
+      expect(summary.players).toMatchObject([{ outcome: 'skipped' }]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('sends and writes nothing in a dry run', async () => {
+      const summary = await ingest({ dryRun: true });
+
+      expect(summary).toMatchObject({
+        players: [{ playerId: 'p_a', outcome: 'planned' }],
+        requests: { estimated: 2, used: 0 },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await count('football_player_birth_evidence')).toBe(0);
+      expect(await count('football_provider_requests')).toBe(0);
+    });
+
+    it('ingests only approved mappings, and says why not', async () => {
+      await mappings.saveCandidates('player', [
+        {
+          canonicalId: 'p_b',
+          providerId: '2',
+          providerName: 'B. Bravo',
+          corroborated: false,
+          evidence: {},
+        },
+        {
+          canonicalId: 'p_c',
+          providerId: '3',
+          providerName: 'C. Charlie',
+          corroborated: true,
+          evidence: {},
+        },
+      ]);
+
+      const { players } = await ingest({ playerIds: ['p_b', 'p_c', 'p_d'] });
+
+      expect(players).toMatchObject([
+        { playerId: 'p_b', outcome: 'ambiguous' },
+        { playerId: 'p_c', outcome: 'skipped' },
+        { playerId: 'p_d', outcome: 'skipped' },
+      ]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('invents nothing for missing fields, and keeps them for review', async () => {
+      provider['/players/profiles?player=1'] = [profile(1, null)];
+      provider['/transfers?player=1'] = [
+        history(1, [
+          move(null, 5, 11),
+          move('0000-00-00', 6, 11),
+          move(daysAgo(50), null, null, null),
+          move(daysAgo(60), 11, 11),
+          move(daysAgo(-30), 11, 21),
+          move(daysAgo(70), 21, 11, null),
+        ]),
+      ];
+
+      const summary = await ingest();
+
+      expect(summary.records).toMatchObject({ ambiguous: 3, failed: 0 });
+      expect(summary.issues.map(({ reason }) => reason)).toEqual([
+        'the provider gives no date of birth',
+        expect.stringContaining('no usable date'),
+        expect.stringContaining('no usable date'),
+        expect.stringContaining('no identified destination'),
+        expect.stringContaining('to itself'),
+        expect.stringContaining('not completed yet'),
+      ]);
+      expect(await count('football_player_transfer_evidence')).toBe(6);
+
+      const found = await evidence();
+
+      expect(found.datesOfBirth).toEqual([]);
+      // The latest completed move has no known destination, so none is given.
+      expect(found.completedTransfers).toEqual([]);
+    });
+
+    it('uses a stored transfer once its club is approved, without a request', async () => {
+      provider['/transfers?player=1'] = [
+        history(1, [move(daysAgo(40), 11, 99), move(daysAgo(900), 5, 21)]),
+      ];
+      await mappings.reject({
+        entity: 'club',
+        canonicalId: 't_south',
+        providerId: '21',
+        reviewedBy: 'Test Reviewer',
+        note: null,
+      });
+
+      expect((await ingest()).issues).toContainEqual(
+        expect.objectContaining({
+          outcome: 'ambiguous',
+          reason: expect.stringContaining(
+            '(99), which has no approved mapping',
+          ),
+        }),
+      );
+      expect((await evidence()).completedTransfers).toEqual([]);
+
+      await approve('club', 't_south', 99);
+      fetchMock.mockClear();
+
+      expect((await evidence()).completedTransfers).toMatchObject([
+        { toClubId: 't_south', completedDate: daysAgo(40) },
+      ]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('withdraws the evidence of a mapping that is revoked', async () => {
+      await ingest();
+      await mappings.reject({
+        entity: 'player',
+        canonicalId: 'p_a',
+        providerId: '1',
+        reviewedBy: 'Test Reviewer',
+        note: 'Wrong player.',
+      });
+
+      expect(await evidence()).toEqual(noRecruitmentEvidence());
+    });
+
+    it('keeps every date of birth the provider gave', async () => {
+      await ingest();
+      provider['/players/profiles?player=1'] = [profile(1, '2004-05-01')];
+
+      const summary = await ingest();
+      const { datesOfBirth } = await evidence();
+
+      expect(summary.records.ambiguous).toBe(1);
+      expect(datesOfBirth.map((item) => item.dateOfBirth)).toEqual([
+        '2003-05-01',
+        '2004-05-01',
+      ]);
+      // On the same day neither is newer, so the age is not known.
+      expect(
+        ageFinding(citeDatesOfBirth(datesOfBirth, today), today, null).reason,
+      ).toBe('conflicting_evidence');
+    });
+
+    it('leaves the age unknown when a configured source disagrees', async () => {
+      await ingest();
+      const { datesOfBirth } = await new CombinedRecruitmentEvidenceSource([
+        new ConfiguredRecruitmentEvidenceSource({
+          ...noRecruitmentEvidence(),
+          datesOfBirth: [
+            dateOfBirth({ playerId: 'p_a', dateOfBirth: '2003-01-05' }),
+          ],
+        }),
+        source,
+      ]).findEvidence({ playerIds: ['p_a'], clubIds: [] });
+
+      expect(
+        ageFinding(citeDatesOfBirth(datesOfBirth, today), today, null).reason,
+      ).toBe('conflicting_evidence');
+    });
+
+    it('stops using a transfer the provider no longer lists', async () => {
+      await ingest();
+      provider['/transfers?player=1'] = [
+        history(1, [move(daysAgo(900), 5, 21, 'Loan')]),
+      ];
+
+      const summary = await ingest();
+
+      expect(summary.records.updated).toBe(1);
+      expect(await count('football_player_transfer_evidence')).toBe(2);
+      expect((await evidence()).completedTransfers).toHaveLength(1);
+    });
+
+    it('keeps stored transfers when the provider suddenly lists none', async () => {
+      await ingest();
+      provider['/transfers?player=1'] = [];
+
+      expect((await ingest()).issues).toContainEqual(
+        expect.objectContaining({
+          outcome: 'ambiguous',
+          reason: expect.stringContaining('2 are stored and were kept'),
+        }),
+      );
+      expect((await evidence()).completedTransfers).toHaveLength(2);
+    });
+  });
+
+  describe('provider failures and budget', () => {
+    beforeEach(async () => {
+      await approve('player', 'p_a', 1);
+      await approve('player', 'p_b', 2);
+
+      for (const id of [1, 2]) {
+        provider[`/players/profiles?player=${id}`] = [
+          profile(id, '2003-05-01'),
+        ];
+        provider[`/transfers?player=${id}`] = [history(id, [])];
+      }
+    });
+
+    it('keeps what succeeded, goes on, and tries the failed player again', async () => {
+      provider['/transfers?player=1'] = () =>
+        new Response(null, { status: 500 });
+
+      const summary = await ingest();
+
+      expect(summary.players).toMatchObject([
+        { playerId: 'p_a', outcome: 'failed' },
+        { playerId: 'p_b', outcome: 'ingested' },
+      ]);
+      expect(summary.records.failed).toBe(1);
+      // Three attempts at the failing request, and three other requests.
+      expect(summary.requests.used).toBe(6);
+      expect((await evidence()).datesOfBirth).toHaveLength(1);
+
+      const next = await ingest({ minAgeHours: 24, dryRun: true });
+
+      expect(next.players).toMatchObject([
+        { playerId: 'p_b', outcome: 'skipped' },
+        { playerId: 'p_a', outcome: 'planned' },
+      ]);
+    });
+
+    it('stops at the daily limit of the provider', async () => {
+      provider['/players/profiles?player=1'] = () =>
+        Response.json({ ...body([]), errors: { requests: 'Limit reached' } });
+
+      const summary = await ingest();
+
+      expect(summary.players).toMatchObject([
+        { playerId: 'p_a', outcome: 'failed' },
+        { playerId: 'p_b', outcome: 'not_attempted' },
+      ]);
+      expect(summary.stoppedEarly).toContain('daily limit');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts no player the run cannot finish', async () => {
+      const summary = await ingest({ allowance: new RequestAllowance(3) });
+
+      expect(summary.players).toMatchObject([
+        { outcome: 'ingested' },
+        { outcome: 'not_attempted' },
+      ]);
+      expect(summary.requests.used).toBe(2);
+    });
+
+    it('shares the daily budget between separate runs', async () => {
+      await ingest({ limit: 1 }, 3);
+
+      const second = await ingest({ limit: 1 }, 3);
+
+      expect(second.stoppedEarly).toContain('3 requests in 24 hours');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(await count('football_provider_requests')).toBe(3);
+    });
+
+    it('never exceeds the budget with concurrent processes', async () => {
+      const { budget } = services(4);
+      const results = await Promise.allSettled(
+        Array.from({ length: 9 }, () => budget.reserve('/test')),
+      );
+
+      expect(
+        results.filter(({ status }) => status === 'fulfilled'),
+      ).toHaveLength(4);
+      expect(await budget.remaining()).toBe(0);
+    });
+
+    it('frees the budget 24 hours after a request', async () => {
+      const { budget } = services(1);
+      await budget.reserve('/test');
+      await dataSource.query(
+        `UPDATE football_provider_requests
+        SET requested_at = NOW() - INTERVAL '25 hours'`,
+      );
+
+      expect(await budget.remaining()).toBe(1);
+      await expect(budget.reserve('/test')).resolves.toBeUndefined();
+    });
+  });
+});

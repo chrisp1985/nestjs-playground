@@ -33,7 +33,7 @@ import {
   DEFAULT_TRANSFER_FEASIBILITY_THRESHOLDS,
   TRANSFER_FEASIBILITY_THRESHOLDS,
 } from '../src/football/transfer-analysis/feasibility/transfer-feasibility.thresholds.js';
-import { ConfiguredRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/configured-recruitment-evidence.source.js';
+import { CombinedRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/combined-recruitment-evidence.source.js';
 import { ConfiguredClubRecruitmentProfileSource } from '../src/football/transfer-analysis/recruitment-preference/club-recruitment-profile.source.js';
 import { RecruitmentEvidenceService } from '../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.service.js';
 import { TransferAnalysisService } from '../src/football/transfer-analysis/transfer-analysis.service.js';
@@ -218,7 +218,7 @@ describe('Transfer analysis execution (e2e)', () => {
 
       expect(Reflect.get(analysis, 'recruitmentEvidence')).toBe(evidence);
       expect(Reflect.get(evidence, 'source')).toBeInstanceOf(
-        ConfiguredRecruitmentEvidenceSource,
+        CombinedRecruitmentEvidenceSource,
       );
       expect(Reflect.get(analysis, 'profiles')).toBeInstanceOf(
         ConfiguredClubRecruitmentProfileSource,

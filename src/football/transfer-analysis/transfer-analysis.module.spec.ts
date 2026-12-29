@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { envValidationSchema } from '../../config/env.validation.js';
+import { ApiFootballClient } from '../api-football/api-football.client.js';
+import { ApiFootballModule } from '../api-football/api-football.module.js';
 import { FootballModule } from '../football.module.js';
 import { FootballCompetitiveContextModule } from '../league-results/football-competitive-context.module.js';
 import { PitchApiClient } from '../providers/pitch-api.client.js';
+import { ApiFootballRecruitmentEvidenceSource } from './recruitment-evidence/api-football-recruitment-evidence.source.js';
 import {
   enabledUnlessFalse,
   TransferAnalysisModule,
@@ -42,6 +45,17 @@ describe('TransferAnalysisModule', () => {
     expect(modules).toContain(FootballCompetitiveContextModule);
     expect(modules).not.toContain(FootballModule);
     expect(providers).not.toContain(PitchApiClient);
+  });
+
+  it('reads stored API-Football evidence, and cannot send a request', () => {
+    const modules = reachable(TransferAnalysisModule);
+    const providers = [...modules].flatMap(
+      (module) => Reflect.getMetadata('providers', module) ?? [],
+    );
+
+    expect(providers).toContain(ApiFootballRecruitmentEvidenceSource);
+    expect(modules).not.toContain(ApiFootballModule);
+    expect(providers).not.toContain(ApiFootballClient);
   });
 });
 

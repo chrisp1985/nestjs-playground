@@ -18,6 +18,8 @@ import {
   ClubRecruitmentProfileSource,
   ConfiguredClubRecruitmentProfileSource,
 } from './recruitment-preference/club-recruitment-profile.source.js';
+import { ApiFootballRecruitmentEvidenceSource } from './recruitment-evidence/api-football-recruitment-evidence.source.js';
+import { CombinedRecruitmentEvidenceSource } from './recruitment-evidence/combined-recruitment-evidence.source.js';
 import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
 import { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
@@ -46,7 +48,8 @@ import {
  *                          -> FootballCompetitiveContextModule
  *
  * FootballModule (PitchAPI client and ingestion, which can write) is not
- * imported anywhere on those paths.
+ * imported anywhere on those paths, and neither is ApiFootballModule: an
+ * analysis only reads what was ingested from API-Football before.
  */
 @Module({
   imports: [
@@ -60,6 +63,7 @@ import {
     LeagueStandingsEvidenceService,
     CompetitiveContextAssessmentService,
     RecruitmentEvidenceService,
+    ApiFootballRecruitmentEvidenceSource,
     TransferFeasibilityService,
     RecruitmentPoolService,
     RecommendationNarrativeService,
@@ -80,11 +84,17 @@ import {
     },
     {
       provide: RecruitmentEvidenceSource,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService): RecruitmentEvidenceSource =>
-        ConfiguredRecruitmentEvidenceSource.fromFile(
-          config.get<string>('RECRUITMENT_EVIDENCE_FILE'),
-        ),
+      inject: [ConfigService, ApiFootballRecruitmentEvidenceSource],
+      useFactory: (
+        config: ConfigService,
+        apiFootball: ApiFootballRecruitmentEvidenceSource,
+      ): RecruitmentEvidenceSource =>
+        new CombinedRecruitmentEvidenceSource([
+          ConfiguredRecruitmentEvidenceSource.fromFile(
+            config.get<string>('RECRUITMENT_EVIDENCE_FILE'),
+          ),
+          apiFootball,
+        ]),
     },
     {
       provide: ClubRecruitmentProfileSource,

@@ -635,7 +635,7 @@ Almost all of it is aggregating every metric of every player in scope, in memory
 
 ### Recruitment evidence
 
-**No evidence is included, and no provider is connected.** PitchAPI has no fees, rivalries, reputations, completed transfers, availability or dates of birth, so all of these are `unknown` until you record some. Enter only facts you can attribute: every record needs a `source`, a checkable `reference` and an `asOfDate`. Point `RECRUITMENT_EVIDENCE_FILE` at a JSON file like this (the values show the format only):
+**No evidence is included.** PitchAPI has no fees, rivalries, reputations, completed transfers, availability or dates of birth, so all of these are `unknown` until you record some. Dates of birth and completed transfers can also be [ingested from API-Football](#api-football-evidence); the rest has to be entered. Enter only facts you can attribute: every record needs a `source`, a checkable `reference` and an `asOfDate`. Point `RECRUITMENT_EVIDENCE_FILE` at a JSON file like this (the values show the format only):
 
 ```json
 {
@@ -672,7 +672,7 @@ Almost all of it is aggregating every metric of every player in scope, in memory
 
 `datesOfBirth` can be left out, so older files still load. The age is counted in completed years on the day of the assessment (UTC); somebody born on 29 February turns a year older on 1 March in other years. A source's newer record replaces its own older one, but if two sources give different dates the age is `unknown`, even if both would give the same age.
 
-The other records are described in `recruitment-evidence.types.ts`. In the file, a reputation score names its methodology by `methodologyId` and `methodologyVersion`, and only scores with the same methodology are compared. Don't enter a market valuation as a fee estimate: it's a different figure. The file is read at startup, and the app won't start if it's invalid. To use a provider instead, bind another `RecruitmentEvidenceSource` in `TransferAnalysisModule`.
+The other records are described in `recruitment-evidence.types.ts`. In the file, a reputation score names its methodology by `methodologyId` and `methodologyVersion`, and only scores with the same methodology are compared. Don't enter a market valuation as a fee estimate: it's a different figure. The file is read at startup, and the app won't start if it's invalid. To add a provider, add its `RecruitmentEvidenceSource` to the `CombinedRecruitmentEvidenceSource` in `TransferAnalysisModule`.
 
 #### What PitchAPI can and can't provide
 
@@ -681,17 +681,84 @@ Checked in December 2026 against its [OpenAPI file](https://pitchapi.dev/openapi
 - **Dates of birth: no.** `GET /players/{id}` returns names, shirt number, position, country code and image. No endpoint has a date of birth or an age.
 - **Transfers: no.** Its [site](https://pitchapi.dev/football-data-api) says it has none. A player appearing for another club isn't proof of a transfer or its date, so none is inferred.
 
-To fill these at scale:
-
-1. Pick a licensed provider that has both, and check that its terms allow storing them.
-2. Map its player and club IDs to the PitchAPI ones in a table. Never match on name alone; send uncertain matches to a person.
-3. Ingest in a separate batch job, like the league results, into append-only tables that keep the source, reference and `asOfDate` of every record. Keep conflicting records rather than picking a winner.
-4. Serve them through a `RecruitmentEvidenceSource` that reads the tables by player and club ID. It's already asked once per analysis, for everybody at once.
-5. Track what share of pooled players has a usable date of birth. When only some do, a profile partly rewards being documented.
+[API-Football](#api-football-evidence) fills both, for the players you map. Track what share of pooled players has a usable date of birth: when only some do, a profile partly rewards being documented.
 
 `db/recruitment-evidence/rivalries.json` is an optional starting point, off by default. It holds one rivalry, Arsenal and Tottenham, from [Arsenal.com](https://www.arsenal.com/feature/20.-spurs-beaten-on-their-first-visit-abRgL0w1Vifg). Its `asOfDate` is the date shown above the article's headline. Manchester City and Manchester United aren't in it, because the date of [the source](https://www.mancity.com/news/mens/psychology-manchester-derby-63851900) couldn't be verified. Without `RECRUITMENT_EVIDENCE_FILE` every rivalry is unknown.
 
 The age limits and the 0.3 points per game that counts as a material sporting step down are heuristics, not calibrated. They're explained in `transfer-feasibility.thresholds.ts`, can be overridden through the `TRANSFER_FEASIBILITY_THRESHOLDS` provider, and are reported in every assessment.
+
+### API-Football evidence
+
+[API-Football](https://www.api-football.com/documentation-v3) is an optional second provider, for dates of birth, transfer histories, player photos and club badges. PitchAPI stays the source of all match data, and its IDs stay the application's IDs. Two commands talk to API-Football; the running service never does. An analysis reads only what's already in the database, and works the same without a key, without any data and without the migration.
+
+#### Setting it up
+
+1. Apply the migration. A new database gets it by itself; an existing one needs it once (re-running it is safe):
+
+   ```bash
+   docker exec -i nestjs-playground-postgres psql -U appuser -d players -v ON_ERROR_STOP=1 < db/init/13-api-football-evidence.sql
+   ```
+
+   PowerShell has no `<`, so there: `Get-Content -Raw db/init/13-api-football-evidence.sql | docker exec -i nestjs-playground-postgres psql -U appuser -d players -v ON_ERROR_STOP=1`
+
+2. Put your key in `.env` as `API_FOOTBALL_API_KEY`. Only the two commands read it. Never give it to a frontend.
+3. `npm run build`, as the commands run from `dist/`.
+
+| Variable                           | Default                              | Purpose                                                                  |
+| ---------------------------------- | ------------------------------------ | ------------------------------------------------------------------------ |
+| `API_FOOTBALL_API_KEY`             |                                      | Needed only to send requests, not for dry runs or reviewing mappings     |
+| `API_FOOTBALL_DAILY_REQUEST_LIMIT` | `100`                                | Requests in any 24 hours, from 1 to 100                                  |
+| `API_FOOTBALL_MIN_INTERVAL_MS`     | `6500`                               | Pause between requests, to stay under a limit of ten a minute            |
+| `API_FOOTBALL_TIMEOUT_MS`          | `10000`                              | Timeout of one attempt                                                   |
+| `API_FOOTBALL_BASE_URL`            | `https://v3.football.api-sports.io`  | Must be https                                                            |
+
+Every attempt, retries included, is recorded in `football_provider_requests` before it's sent, and the budget is counted from there. So it holds across restarts, repeated commands and commands running at the same time. It's a sliding 24 hours because I couldn't confirm when API-Football resets its own quota. To allow more than 100, change `MAX_API_FOOTBALL_DAILY_REQUEST_LIMIT` in `api-football.limits.ts`.
+
+#### A pilot with five players
+
+```bash
+# 1. Find the club. Costs 1 request
+npm run map:api-football -- suggest-clubs --club <club id>
+
+# 2. Check the suggestion, then approve it. No request
+npm run map:api-football -- approve --type club --id <club id> --provider-id <n> --reviewed-by "<your name>"
+
+# 3. Find its players in the current squad. Costs 1 request
+npm run map:api-football -- suggest-players --club <club id>
+
+# 4. Approve five of them, one at a time. No request
+npm run map:api-football -- approve --type player --id <player id> --provider-id <n> --reviewed-by "<your name>"
+
+# 5. See the plan, then ingest. Costs 10 requests, or a few more if some need a retry
+npm run ingest:api-football -- --limit 5 --max-requests 15 --dry-run
+npm run ingest:api-football -- --limit 5 --max-requests 15
+```
+
+Without `--player`, step 5 takes the approved players who were ingested longest ago. Players ingested in the last 24 hours are skipped; `--min-age-hours 0` includes them. A dry run sends no request and writes nothing, so it can't tell you what the provider would answer. `--help` on either command lists every option.
+
+In PowerShell, npm may swallow the `--`. If options don't arrive, run the file directly, e.g. `node dist/football/api-football/ingestion/api-football-ingestion.cli.js --limit 5 --dry-run`.
+
+#### Approving mappings
+
+Nothing is ever approved automatically. A mapping is one of:
+
+- `suggested`: a single candidate, backed by more than its name. For a club, that's the same name and the country of a league it plays in. For a player, it's being in the squad of their approved club or, with `--search-profiles`, a transfer from or to it.
+- `ambiguous`: several candidates, or only a name. It stays unresolved until somebody decides. Approving one needs a `--note` saying what it rests on.
+- `approved`: the only status that's used. The reviewer and time are recorded, and an ID can be approved for only one counterpart.
+- `rejected`: never suggested again. Rejecting an approved mapping revokes it, and its evidence stops being used at once.
+
+Squads list players as "B. Saka", so compare the `evidence` of a suggestion (shirt numbers, for one) before approving it. `npm run map:api-football -- list --type player --status ambiguous` shows what's waiting. If nothing was found, look the ID up yourself and approve it with a note.
+
+#### What's stored, and how it's used
+
+- Every record has exactly one outcome in the summary: `imported`, `updated`, `skipped` (unchanged or nothing usable), `ambiguous` (kept for review, not used as it stands) or `failed`. `issues` gives the reasons. The exit code is 1 if a player failed or the run stopped early.
+- **Evidence is stored under API-Football's IDs** and translated through approved mappings when it's read. Approving a club later makes its stored transfers usable without another request.
+- **Transfers need an approved destination club.** If a player's latest transfer goes to an unmapped club, none of their transfers are used, because an older one would pass for the latest and hide a recent signing.
+- **Only "Loan" sets a transfer type.** "Free", "N/A", a fee and the end of a loan are all `not_stated`. The original text is kept, but a fee is never read as a figure, let alone a valuation.
+- Transfers without a real date, or dated in the future, are stored but not used.
+- If API-Football changes a date of birth, both are kept and the newer one counts. A transfer it no longer lists is marked as withdrawn.
+- **Neither source outranks the other.** If the JSON file and API-Football give different dates of birth, the age is `unknown`. If they give different destinations for the latest transfer, it's `conflicting`. The report quotes both.
+- Photo and badge URLs are in `football_provider_images`, apart from the evidence, and no API serves them yet. Check the image rights before you show them.
 
 ## Running the service
 
@@ -727,6 +794,7 @@ All settings are environment variables, loaded with [`@nestjs/config`](https://d
 | `TRANSFER_ANALYSIS_NARRATIVE` | no                          | `true`                  | Let the LLM explain the finished list; `false` uses the application's own text |
 | `RECRUITMENT_EVIDENCE_FILE` | no                            |                         | JSON file of sourced recruitment evidence, see [Transfer feasibility](#transfer-feasibility); without it that evidence is reported as unknown |
 | `RECRUITMENT_PROFILES_FILE` | no                            |                         | JSON file of configured club recruitment profiles, see [Club recruitment profiles](#club-recruitment-profiles); without it no preference is applied |
+| `API_FOOTBALL_*`         | no                               |                         | Only for the API-Football commands, see [API-Football evidence](#api-football-evidence) |
 | `EMBEDDING_PROVIDER`     | no                               | `fake`                  | `fake` or `voyage`                                                                |
 | `VOYAGE_API_KEY`         | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage AI API key                                                                 |
 | `VOYAGE_EMBEDDING_MODEL` | when `EMBEDDING_PROVIDER=voyage` |                         | Voyage model, e.g. `voyage-4-lite`                                                |
@@ -749,6 +817,7 @@ On first start, Postgres runs the scripts in `db/init/` in order:
 - `02-seed-players.sql` inserts the 50 base players (copied from `springbootplay`'s `V2__seed_world_cup_players.sql`)
 - `03-scouting-reports.sql` creates the `scouting_reports` table (column names are quoted camelCase to match the entity)
 - `04-document-chunks.sql` enables the `vector` extension and creates the `document_chunks` table for policy embeddings
+- `13-api-football-evidence.sql` creates the identity mapping, evidence, image and request tables for [API-Football](#api-football-evidence)
 
 The Premier League evidence tables used by the senior evaluation aren't created here. See [Premier League evidence data](#premier-league-evidence-data).
 
@@ -967,6 +1036,12 @@ The document and embedding tests don't need a Voyage key either:
 - `test/integration/document-pipeline.integration.spec.ts`: ingests and chunks the real `promotion-policy.pdf`. It's a `.spec.ts` so it runs with `npm test`
 
 The e2e tests boot the whole application against the seeded Postgres, so run `docker compose up -d` first. They cover filtering, validation errors, the full create → update → delete cycle, and the `/api` and `/api-json` docs. The write tests delete the player they create, so the seed data stays intact.
+
+`api-football-evidence` needs only the database. It works in a temporary schema of its own and never contacts API-Football:
+
+```bash
+node --env-file=.env node_modules/vitest/vitest.mjs run --config vitest.config.e2e.ts test/api-football-evidence.e2e-spec.ts
+```
 
 **Some e2e tests poll the real SQS queues.** `academy`, `app` and `metrics` start the whole app with its consumers, so they receive messages from whatever queues your `.env` names. Point the queue URLs and AWS credentials at something harmless first. `transfer-analysis-execution` replaces every consumer.
 
