@@ -278,6 +278,82 @@ describe('parseMatchLineupsResponse', () => {
         );
     });
 
+    describe('substitute names', () => {
+        const withSub = (overrides: Json) =>
+            lineups({
+                home: lineupSide({
+                    subs: [
+                        lineupPlayer({ player_id: 'p_2' }),
+                        lineupPlayer({ player_id: 'p_3', ...overrides }),
+                    ],
+                }),
+            });
+
+        it.each([
+            ['empty', ''],
+            ['whitespace-only', ' \t\n '],
+        ])('normalises an %s name to null, keeping the rest', (_label, name) => {
+            const parsed = parseMatchLineupsResponse(
+                withSub({ name, extra: true }),
+                ENDPOINT,
+            );
+
+            expect(parsed.home.subs).toEqual([
+                lineupPlayer({ player_id: 'p_2' }),
+                lineupPlayer({ player_id: 'p_3', name: null }),
+            ]);
+        });
+
+        it.each([
+            ['missing', undefined],
+            ['null', null],
+            ['number', 42],
+        ])('rejects a %s name', (received, name) => {
+            expectFieldError(
+                () => parseMatchLineupsResponse(withSub({ name }), ENDPOINT),
+                'data.home.subs[1].name',
+                `must be a non-empty string (received ${received})`,
+            );
+        });
+
+        it('still validates the other fields of an unnamed substitute', () => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        withSub({ name: '', player_id: ' ' }),
+                        ENDPOINT,
+                    ),
+                'data.home.subs[1].player_id',
+                'must be a non-empty string (received blank string)',
+            );
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        withSub({ name: '', position_id: 1.5 }),
+                        ENDPOINT,
+                    ),
+                'data.home.subs[1].position_id',
+                'must be an integer or null (received number)',
+            );
+        });
+
+        it('still rejects a blank starter name', () => {
+            expectFieldError(
+                () =>
+                    parseMatchLineupsResponse(
+                        lineups({
+                            home: lineupSide({
+                                starters: [lineupPlayer({ name: '' })],
+                            }),
+                        }),
+                        ENDPOINT,
+                    ),
+                'data.home.starters[0].name',
+                'must be a non-empty string (received blank string)',
+            );
+        });
+    });
+
     describe('coach', () => {
         it('keeps a valid coach name unchanged', () => {
             const parsed = parseMatchLineupsResponse(

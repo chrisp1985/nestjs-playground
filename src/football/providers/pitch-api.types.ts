@@ -50,12 +50,20 @@ export interface PitchApiLineupPlayer {
     pitch_y: number | null;
 }
 
+/** `name` is null when the provider sent a blank one. */
+export interface PitchApiLineupSubstitute extends Omit<
+    PitchApiLineupPlayer,
+    'name'
+> {
+    name: string | null;
+}
+
 export interface PitchApiLineupSide {
     formation: string | null;
     confirmed: boolean | null;
     coach: { name: string } | null;
     starters: PitchApiLineupPlayer[];
-    subs: PitchApiLineupPlayer[];
+    subs: PitchApiLineupSubstitute[];
 }
 
 export interface PitchApiMatchLineups {

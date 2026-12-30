@@ -1,0 +1,31 @@
+{
+  "formatVersion": 1,
+  "profiles": [
+    {
+      "profileId": "tottenham-recruitment",
+      "version": "1",
+      "clubId": "t_4A7FfD",
+      "name": "Tottenham recruitment strategy",
+      "enabled": true,
+      "agePreference": {
+        "preferredMinAge": 20,
+        "preferredMaxAge": 25,
+        "strength": 0.6,
+        "rationale": "resale_proxy"
+      }
+    },
+    {
+      "profileId": "brighton-recruitment",
+      "version": "1",
+      "clubId": "t_3eV7Ev",
+      "name": "Brighton recruitment strategy",
+      "enabled": true,
+      "agePreference": {
+        "preferredMinAge": 18,
+        "preferredMaxAge": 23,
+        "strength": 1,
+        "rationale": "resale_proxy"
+      }
+    }
+  ]
+}

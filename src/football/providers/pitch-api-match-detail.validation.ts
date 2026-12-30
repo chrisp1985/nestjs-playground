@@ -14,6 +14,7 @@ import {
     type PitchApiCreation,
     type PitchApiLineupPlayer,
     type PitchApiLineupSide,
+    type PitchApiLineupSubstitute,
     type PitchApiMatchAdvancedPlayerStats,
     type PitchApiMatchAdvancedStats,
     type PitchApiMatchLineups,
@@ -234,6 +235,30 @@ function parseLineupPlayer(
 }
 
 /*
+ * PitchAPI occasionally sends an empty or whitespace-only name for a
+ * substitute. That is treated as missing data and normalised to null, so the
+ * mapper can look the name up elsewhere. The name must still be present and a
+ * string, and every other field is validated exactly as for a starter.
+ */
+function parseLineupSubstitute(
+    value: unknown,
+    endpoint: string,
+    field: string,
+): PitchApiLineupSubstitute {
+    const player = requireObject(value, endpoint, field);
+
+    if (typeof player.name === 'string' && player.name.trim().length === 0) {
+        // The placeholder only satisfies the shared parser; it is discarded.
+        return {
+            ...parseLineupPlayer({ ...player, name: '-' }, endpoint, field),
+            name: null,
+        };
+    }
+
+    return parseLineupPlayer(player, endpoint, field);
+}
+
+/*
  * PitchAPI sends an empty or whitespace-only coach name when the coach is
  * unknown. That carries no more information than a null coach, so it is
  * normalised to null. The coach must still be null or an object, and its name
@@ -283,7 +308,11 @@ function parseLineupSide(
         ),
         subs: requireArray(side.subs, endpoint, `${field}.subs`).map(
             (player, index) =>
-                parseLineupPlayer(player, endpoint, `${field}.subs[${index}]`),
+                parseLineupSubstitute(
+                    player,
+                    endpoint,
+                    `${field}.subs[${index}]`,
+                ),
         ),
     };
 }

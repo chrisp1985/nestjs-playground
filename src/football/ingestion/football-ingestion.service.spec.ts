@@ -8,6 +8,8 @@ import type {
 import {
     FootballDataMapper,
     FootballDataMappingError,
+    type FootballDataQualityIssue,
+    type FootballMatchMapping,
     type PitchApiMatchDetails,
 } from '../mapping/football-data.mapper.js';
 import { FootballRepository } from '../persistence/football.repository.js';
@@ -66,6 +68,13 @@ function dataset(matchId: string): FootballMatchDataset {
         lineups: [],
         playerStats: [],
     };
+}
+
+function mapping(
+    matchId: string,
+    dataQualityIssues: FootballDataQualityIssue[] = [],
+): FootballMatchMapping {
+    return { dataset: dataset(matchId), dataQualityIssues };
 }
 
 /** Three finished matches, deliberately out of date order. */
@@ -128,7 +137,7 @@ describe('FootballIngestionService', () => {
             async (id: string) => ({ source: 'advancedPlayers', id }),
         );
         mapper.mapPitchApiMatch.mockImplementation(
-            (details: PitchApiMatchDetails) => dataset(details.match.id),
+            (details: PitchApiMatchDetails) => mapping(details.match.id),
         );
         repository.findIngestedMatchIds.mockResolvedValue(new Set());
         repository.saveMatch.mockResolvedValue(undefined);
@@ -180,6 +189,7 @@ describe('FootballIngestionService', () => {
             failed: 0,
             failedMatchIds: [],
             failures: [],
+            dataQualityIssues: [],
             stoppedEarly: null,
             durationMs: expect.any(Number),
         });
@@ -375,7 +385,7 @@ describe('FootballIngestionService', () => {
                 if (details.match.id === 'M-new') {
                     throw new FootballDataMappingError('M-new', 'bad data');
                 }
-                return dataset(details.match.id);
+                return mapping(details.match.id);
             },
         );
 
@@ -389,6 +399,38 @@ describe('FootballIngestionService', () => {
                 reason: 'FootballDataMappingError: Football data mapping failed for match M-new: bad data',
             },
         ]);
+    });
+
+    it('stores a match with data-quality issues and reports them', async () => {
+        const issue: FootballDataQualityIssue = {
+            type: 'unresolved_substitute_name',
+            matchId: 'M-new',
+            clubId: 'C1',
+            playerId: 'P9',
+        };
+        mapper.mapPitchApiMatch.mockImplementation(
+            (details: PitchApiMatchDetails) =>
+                mapping(
+                    details.match.id,
+                    details.match.id === 'M-new' ? [issue] : [],
+                ),
+        );
+
+        const summary = await ingest();
+
+        expect(repository.saveMatch).toHaveBeenCalledWith(
+            league,
+            dataset('M-new'),
+        );
+        expect(summary).toMatchObject({
+            successful: 3,
+            failed: 0,
+            dataQualityIssues: [issue],
+        });
+        expect(Logger.prototype.warn).toHaveBeenCalledTimes(1);
+        expect(Logger.prototype.warn).toHaveBeenCalledWith(
+            expect.stringMatching(/M-new: omitted substitute P9 \(club C1\)/),
+        );
     });
 
     it('stops the run on a rate-limit response', async () => {

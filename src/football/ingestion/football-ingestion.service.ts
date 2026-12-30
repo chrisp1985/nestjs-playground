@@ -4,6 +4,8 @@ import type { FootballLeague } from '../football-data.types.js';
 import {
     FINISHED_MATCH_STATUS,
     FootballDataMapper,
+    type FootballDataQualityIssue,
+    type FootballMatchMapping,
     type PitchApiMatchDetails,
 } from '../mapping/football-data.mapper.js';
 import {
@@ -58,6 +60,8 @@ export interface FootballIngestionSummary {
     failed: number;
     failedMatchIds: string[];
     failures: FootballIngestionFailure[];
+    /** Provider data left out of matches that were otherwise stored. */
+    dataQualityIssues: FootballDataQualityIssue[];
     /** Why the run stopped before processing every selected match, if it did. */
     stoppedEarly: string | null;
     durationMs: number;
@@ -158,6 +162,7 @@ export class FootballIngestionService {
             failed: 0,
             failedMatchIds: [],
             failures: [],
+            dataQualityIssues: [],
             stoppedEarly: null,
             durationMs: 0,
         };
@@ -176,14 +181,29 @@ export class FootballIngestionService {
             const matchStartedAt = performance.now();
 
             try {
-                const counts = await this.ingestMatch(league, season, match);
+                const { dataset, dataQualityIssues } = await this.ingestMatch(
+                    league,
+                    season,
+                    match,
+                );
 
                 summary.successful += 1;
                 consecutiveFailures = 0;
                 this.logger.log(
-                    `${position} Stored match ${match.id}: ${counts} ` +
+                    `${position} Stored match ${match.id}: ` +
+                        `${dataset.players.length} players, ` +
+                        `${dataset.lineups.length} lineup entries, ` +
+                        `${dataset.playerStats.length} player statistics ` +
                         `in ${elapsedMs(matchStartedAt)} ms`,
                 );
+
+                for (const issue of dataQualityIssues) {
+                    summary.dataQualityIssues.push(issue);
+                    this.logger.warn(
+                        `${position} Match ${match.id}: omitted substitute ${issue.playerId} ` +
+                            `(club ${issue.clubId}) from the lineup; the provider sent no name`,
+                    );
+                }
             } catch (error) {
                 const failure = toMatchFailure(match.id, error);
 
@@ -227,22 +247,19 @@ export class FootballIngestionService {
         league: FootballLeague,
         season: string,
         match: PitchApiMatch,
-    ): Promise<string> {
+    ): Promise<FootballMatchMapping> {
         const details = await runStage('fetch', () =>
             this.fetchDetails(league.leagueId, season, match),
         );
-        const dataset = await runStage('map', () =>
+        const mapping = await runStage('map', () =>
             this.mapper.mapPitchApiMatch(details),
         );
 
         await runStage('persist', () =>
-            this.repository.saveMatch(league, dataset),
+            this.repository.saveMatch(league, mapping.dataset),
         );
 
-        return (
-            `${dataset.players.length} players, ${dataset.lineups.length} lineup entries, ` +
-            `${dataset.playerStats.length} player statistics`
-        );
+        return mapping;
     }
 
     /** Sequential, and stops at the first failing request. */

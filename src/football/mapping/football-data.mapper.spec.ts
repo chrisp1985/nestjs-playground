@@ -13,6 +13,7 @@ import {
     type PitchApiAdvancedTeamStats,
     type PitchApiLineupPlayer,
     type PitchApiLineupSide,
+    type PitchApiLineupSubstitute,
     type PitchApiMetricGroup,
     type PitchApiPlayerStatsEntry,
     type PitchApiStandardStatGroup,
@@ -53,7 +54,7 @@ function lineupPlayer(
 
 function lineupSide(
     starters: PitchApiLineupPlayer[],
-    subs: PitchApiLineupPlayer[] = [],
+    subs: PitchApiLineupSubstitute[] = [],
     overrides: Partial<PitchApiLineupSide> = {},
 ): PitchApiLineupSide {
     return {
@@ -251,7 +252,7 @@ function buildDetails(): PitchApiMatchDetails {
 const mapper = new FootballDataMapper();
 
 function map(details: PitchApiMatchDetails) {
-    return mapper.mapPitchApiMatch(details);
+    return mapper.mapPitchApiMatch(details).dataset;
 }
 
 function statsFor(details: PitchApiMatchDetails, playerId: string) {
@@ -489,7 +490,7 @@ describe('FootballDataMapper', () => {
         });
 
         it('is exposed as an injectable with no dependencies', () => {
-            expect(mapper.mapPitchApiMatch(buildDetails()).match.matchId).toBe(
+            expect(mapper.mapPitchApiMatch(buildDetails()).dataset.match.matchId).toBe(
                 'm_1',
             );
         });
@@ -654,6 +655,94 @@ describe('FootballDataMapper', () => {
                 awayScore: null,
             });
             expect(statsFor(details, 'p_a1')!.advancedMinutesPlayed).toBeNull();
+        });
+    });
+
+    describe('substitutes without a name', () => {
+        const unnamed = (playerId: string): PitchApiLineupSubstitute => ({
+            ...lineupPlayer(playerId),
+            name: null,
+        });
+
+        const playerNamed = (details: PitchApiMatchDetails, id: string) =>
+            map(details).players.find((player) => player.playerId === id)?.name;
+
+        it('reports no issues when every substitute is named', () => {
+            expect(
+                mapper.mapPitchApiMatch(buildDetails()).dataQualityIssues,
+            ).toEqual([]);
+        });
+
+        it('uses the name from standard statistics', () => {
+            const details = buildDetails();
+            details.lineups.home.subs = [
+                { ...details.lineups.home.subs[0], name: null },
+            ];
+
+            // Exactly the result of a response that had the name.
+            expect(mapper.mapPitchApiMatch(details)).toEqual(
+                mapper.mapPitchApiMatch(buildDetails()),
+            );
+            expect(playerNamed(details, 'p_h2')).toBe('Name p_h2');
+        });
+
+        it('uses the name from advanced statistics when there are no standard ones', () => {
+            const details = buildDetails();
+            details.lineups.home.subs.push(unnamed('p_h3'));
+            details.advancedPlayerStats.players.push(
+                advancedPlayer('p_h3', HOME, 5),
+            );
+
+            const { dataset, dataQualityIssues } =
+                mapper.mapPitchApiMatch(details);
+
+            expect(playerNamed(details, 'p_h3')).toBe('Name p_h3');
+            expect(dataset.lineups).toContainEqual(
+                expect.objectContaining({
+                    playerId: 'p_h3',
+                    clubId: HOME,
+                    isStarter: false,
+                }),
+            );
+            expect(dataQualityIssues).toEqual([]);
+        });
+
+        it('omits and reports a substitute no response names, keeping everything else', () => {
+            const details = buildDetails();
+            details.lineups.home.subs.push(unnamed('p_h3'));
+
+            expect(mapper.mapPitchApiMatch(details)).toEqual({
+                dataset: map(buildDetails()),
+                dataQualityIssues: [
+                    {
+                        type: 'unresolved_substitute_name',
+                        matchId: 'm_1',
+                        clubId: HOME,
+                        playerId: 'p_h3',
+                    },
+                ],
+            });
+        });
+
+        it('rejects an unnamed substitute whose statistics are for the other club', () => {
+            const details = buildDetails();
+            details.lineups.home.subs.push(unnamed('p_a2'));
+
+            expectMappingError(
+                details,
+                `player "p_a2" belongs to club "${AWAY}" in standard player statistics but to "${HOME}" in lineups`,
+            );
+        });
+
+        it('rejects an unnamed substitute who is also a starter without statistics', () => {
+            const details = buildDetails();
+            details.lineups.home.starters.push(lineupPlayer('p_h3'));
+            details.lineups.home.subs.push(unnamed('p_h3'));
+
+            expectMappingError(
+                details,
+                'conflicting duplicate lineup entry for "p_h3"',
+            );
         });
     });
 

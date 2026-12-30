@@ -16,6 +16,7 @@ import type {
     PitchApiAdvancedTeamStats,
     PitchApiLineupPlayer,
     PitchApiLineupSide,
+    PitchApiLineupSubstitute,
     PitchApiMatch,
     PitchApiMatchAdvancedPlayerStats,
     PitchApiMatchAdvancedStats,
@@ -57,6 +58,20 @@ export interface PitchApiMatchDetails {
     advancedPlayerStats: PitchApiMatchAdvancedPlayerStats;
 }
 
+/** A substitute left out of the lineup because no response names them. */
+export interface FootballDataQualityIssue {
+    type: 'unresolved_substitute_name';
+    matchId: string;
+    clubId: string;
+    playerId: string;
+}
+
+/** The dataset to store, plus the provider data that had to be left out. */
+export interface FootballMatchMapping {
+    dataset: FootballMatchDataset;
+    dataQualityIssues: FootballDataQualityIssue[];
+}
+
 /**
  * Raised when validated provider responses cannot be combined into a
  * consistent dataset: identifiers that disagree, conflicting duplicates,
@@ -86,7 +101,7 @@ interface PlayerRecord extends FootballPlayer {
  */
 @Injectable()
 export class FootballDataMapper {
-    mapPitchApiMatch(details: PitchApiMatchDetails): FootballMatchDataset {
+    mapPitchApiMatch(details: PitchApiMatchDetails): FootballMatchMapping {
         return new PitchApiMatchMapping(details).map();
     }
 }
@@ -96,12 +111,13 @@ class PitchApiMatchMapping {
     private readonly matchId: string;
     private readonly clubs = new Map<string, FootballClub>();
     private readonly players = new Map<string, PlayerRecord>();
+    private readonly dataQualityIssues: FootballDataQualityIssue[] = [];
 
     constructor(private readonly details: PitchApiMatchDetails) {
         this.matchId = details.match.id;
     }
 
-    map(): FootballMatchDataset {
+    map(): FootballMatchMapping {
         const match = this.mapMatch();
 
         this.requireSameMatchId('lineups', this.details.lineups.match_id);
@@ -122,7 +138,7 @@ class PitchApiMatchMapping {
         const lineups = this.mapLineups();
         const advancedByPlayer = this.indexAdvancedPlayerStats();
 
-        return {
+        const dataset: FootballMatchDataset = {
             match,
             clubs: [...this.clubs.values()],
             players: [...this.players.values()].map(
@@ -139,6 +155,8 @@ class PitchApiMatchMapping {
                 advancedByPlayer,
             ),
         };
+
+        return { dataset, dataQualityIssues: this.dataQualityIssues };
     }
 
     // --- Match and clubs -----------------------------------------------------
@@ -307,6 +325,7 @@ class PitchApiMatchMapping {
     private mapLineups(): FootballLineupEntry[] {
         const { match, lineups } = this.details;
         const entries = new Map<string, FootballLineupEntry>();
+        const knownNames = this.indexPlayerNames();
 
         const addSide = (side: PitchApiLineupSide, clubId: string): void => {
             const add = (player: PitchApiLineupPlayer, isStarter: boolean) => {
@@ -332,13 +351,64 @@ class PitchApiMatchMapping {
             };
 
             side.starters.forEach((player) => add(player, true));
-            side.subs.forEach((player) => add(player, false));
+            side.subs.forEach((player) => {
+                const name = player.name ?? knownNames.get(player.player_id);
+
+                if (name === undefined) {
+                    this.dataQualityIssues.push({
+                        type: 'unresolved_substitute_name',
+                        matchId: this.matchId,
+                        clubId,
+                        playerId: player.player_id,
+                    });
+                    return;
+                }
+
+                add({ ...player, name }, false);
+            });
         };
 
         addSide(lineups.home, match.home_team.id);
         addSide(lineups.away, match.away_team.id);
 
         return [...entries.values()];
+    }
+
+    /**
+     * Names by player id, preferring standard over advanced statistics. Names
+     * from the lineups come last: they only matter when an unnamed substitute
+     * repeats another entry's id, which must reach the duplicate and club
+     * checks rather than be omitted as unresolved.
+     */
+    private indexPlayerNames(): Map<string, string> {
+        const { lineups, playerStats, advancedPlayerStats } = this.details;
+        const names = new Map<string, string>();
+        const add = (playerId: string, name: string | null): void => {
+            if (name !== null && !names.has(playerId)) {
+                names.set(playerId, name);
+            }
+        };
+
+        for (const { player } of playerStats) {
+            add(player.id, player.name);
+        }
+
+        for (const { player } of advancedPlayerStats.players) {
+            add(player.id, player.name);
+        }
+
+        const lineupPlayers: PitchApiLineupSubstitute[] = [
+            ...lineups.home.starters,
+            ...lineups.home.subs,
+            ...lineups.away.starters,
+            ...lineups.away.subs,
+        ];
+
+        for (const player of lineupPlayers) {
+            add(player.player_id, player.name);
+        }
+
+        return names;
     }
 
     private mapTeamStats(): FootballTeamStats[] {
