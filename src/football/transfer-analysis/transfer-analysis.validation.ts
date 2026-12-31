@@ -87,6 +87,7 @@ import {
   recruitmentSummary,
   shortfallCauses,
 } from './selection/recruitment-selection.validation.js';
+import { rankingPolicyFeatures } from './selection/recruitment-ranking.policy.js';
 import { BUDGET_ENFORCEMENTS } from './selection/recruitment-selection.dto.js';
 import {
   boundedNumber,
@@ -585,12 +586,14 @@ function checkOutcome(
       issues.push('an insufficient_evidence result must not recommend players');
     }
 
-    // Players excluded by policy are no gap in the football evidence.
-    const excludedByPolicy = shortfall?.causes?.some(
-      (cause) => cause.code === 'policy_exclusion',
+    // Players who were left out are no gap in the football evidence.
+    const excluded = shortfall?.causes?.some((cause) =>
+      ['already_at_club', 'on_loan_from_club', 'policy_exclusion'].includes(
+        cause.code,
+      ),
     );
 
-    if (missingEvidence?.length === 0 && !excludedByPolicy) {
+    if (missingEvidence?.length === 0 && !excluded) {
       issues.push(
         'an insufficient_evidence result must identify missingEvidence',
       );
@@ -783,12 +786,22 @@ function checkRecommendations(
           observedClub: item.mostRecentObservedClub,
           competitiveContext: item.competitiveContext,
           ranked,
+          legacyTransferRules: usesLegacyTransferRules(item),
         },
         `${field}.feasibility`,
         issues,
       );
     }
   });
+}
+
+/** A version that is not known here is held to the current rules. */
+function usesLegacyTransferRules({ ranking }: TransferRecommendation): boolean {
+  return (
+    !ranking ||
+    rankingPolicyFeatures(ranking.policyId, ranking.policyVersion)
+      ?.transferSequence === false
+  );
 }
 
 /** The context must be about this request's club and this player's club. */

@@ -38,6 +38,7 @@ export class CombinedRecruitmentEvidenceSource extends RecruitmentEvidenceSource
       combined.rivalries.push(...records.rivalries);
       combined.reputationAssessments.push(...records.reputationAssessments);
       combined.completedTransfers.push(...records.completedTransfers);
+      combined.withheldTransfers.push(...records.withheldTransfers);
       combined.availabilityReports.push(...records.availabilityReports);
       combined.datesOfBirth.push(...records.datesOfBirth);
     }

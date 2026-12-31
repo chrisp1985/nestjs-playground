@@ -10,16 +10,19 @@ import {
 } from './recruitment-evidence.source.js';
 import {
   noRecruitmentEvidence,
+  type CompletedTransferType,
   type RecruitmentEvidenceRecords,
+  type WithheldTransfer,
 } from './recruitment-evidence.types.js';
 
 const PROVIDER = 'api-football';
 
 /**
- * Latest transfers given for a player. The rules use only the latest one, and
- * quote ten records of all sources together: this leaves room for the others.
+ * Latest transfers given for a player. One more than the rules quote of all
+ * sources together (MAX_CITED_RECORDS), so that they make the cut, by date,
+ * and report it.
  */
-export const MAX_TRANSFERS_PER_PLAYER = 5;
+export const MAX_TRANSFERS_PER_PLAYER = 11;
 
 /** The table does not exist: db/init/13-api-football-evidence.sql is not applied. */
 const UNDEFINED_TABLE = '42P01';
@@ -41,8 +44,8 @@ WHERE e.provider = $1 AND p.player_id = ANY($2::text[])
 ORDER BY e.evidence_id`;
 
 /**
- * Completed transfers the provider still lists, latest first. A move from a
- * club to itself is none. The destination is null without an approved
+ * Completed transfers the provider still lists, latest first, and those it
+ * gives no usable date for. A move from a club to itself is none. The destination is null without an approved
  * mapping; an unmapped origin is, too, which the record allows.
  */
 export const STORED_TRANSFERS_SQL = `
@@ -55,7 +58,8 @@ SELECT
   origin.club_id AS "fromClubId",
   destination.club_id AS "toClubId",
   to_char(e.transfer_date, 'YYYY-MM-DD') AS "completedDate",
-  e.transfer_type AS type
+  e.transfer_type AS type,
+  e.provider_type AS "providerType"
 FROM football_player_transfer_evidence e
 JOIN football_player_identity_mappings p
   ON p.provider = e.provider
@@ -72,17 +76,40 @@ LEFT JOIN football_club_identity_mappings destination
 WHERE e.provider = $1
   AND p.player_id = ANY($2::text[])
   AND e.withdrawn_at IS NULL
-  AND e.transfer_date <= (e.last_observed_at AT TIME ZONE 'UTC')::date
+  AND (
+    e.transfer_date IS NULL
+    OR e.transfer_date <= (e.last_observed_at AT TIME ZONE 'UTC')::date
+  )
   AND (
     e.to_provider_club_id IS NULL
     OR e.from_provider_club_id IS DISTINCT FROM e.to_provider_club_id
   )
-ORDER BY e.transfer_date DESC, e.evidence_id`;
+ORDER BY e.transfer_date DESC NULLS LAST, e.evidence_id`;
 
-interface StoredTransfer {
-  playerId: string;
-  toClubId: string | null;
-  completedDate: string;
+type StoredTransfer = WithheldTransfer;
+
+interface TypedTransfer {
+  type: CompletedTransferType;
+  /** The provider's own text. */
+  providerType: string | null;
+}
+
+/** How the provider may word the end of a loan, in lower case. */
+const LOAN_RETURNS = ['back from loan', 'return from loan', 'end of loan'];
+
+/**
+ * Tells a loan return, which is stored as not_stated beside the provider's
+ * text. Read from that text here, so it also holds for what was stored before,
+ * and only where the text says so.
+ */
+export function withLoanReturns<T extends TypedTransfer>({
+  providerType,
+  ...transfer
+}: T): Omit<T, 'providerType'> {
+  return transfer.type === 'not_stated' &&
+    LOAN_RETURNS.includes(providerType?.trim().toLowerCase() ?? '')
+    ? { ...transfer, type: 'loan_return' }
+    : transfer;
 }
 
 /**
@@ -109,19 +136,22 @@ export class ApiFootballRecruitmentEvidenceSource extends RecruitmentEvidenceSou
     const parameters = [PROVIDER, [...playerIds]];
 
     try {
-      const [datesOfBirth, transfers]: [unknown[], StoredTransfer[]] =
-        await Promise.all([
-          this.dataSource.query(STORED_DATES_OF_BIRTH_SQL, parameters),
-          this.dataSource.query(STORED_TRANSFERS_SQL, parameters),
-        ]);
+      const [datesOfBirth, transfers]: [
+        unknown[],
+        (StoredTransfer & TypedTransfer)[],
+      ] = await Promise.all([
+        this.dataSource.query(STORED_DATES_OF_BIRTH_SQL, parameters),
+        this.dataSource.query(STORED_TRANSFERS_SQL, parameters),
+      ]);
 
       return {
         ...noRecruitmentEvidence(),
         datesOfBirth: this.valid(datesOfBirth, playerDateOfBirth),
         completedTransfers: this.valid(
-          usableTransfers(transfers),
+          usableTransfers(transfers).map(withLoanReturns),
           completedTransfer,
         ),
+        withheldTransfers: withheldTransfers(transfers),
       };
     } catch (error: unknown) {
       if (!isUndefinedTable(error)) {
@@ -161,12 +191,12 @@ export class ApiFootballRecruitmentEvidenceSource extends RecruitmentEvidenceSou
  * their latest is not mapped: an earlier move would then pass for the latest,
  * and hide a recent signing.
  */
-export function usableTransfers<T extends StoredTransfer>(
-  transfers: readonly T[],
-): T[] {
-  const byPlayer = new Map<string, T[]>();
+export function usableTransfers<
+  T extends Pick<StoredTransfer, 'playerId' | 'toClubId' | 'completedDate'>,
+>(transfers: readonly T[]): T[] {
+  const byPlayer = new Map<string, (T & { completedDate: string })[]>();
 
-  for (const transfer of transfers) {
+  for (const transfer of transfers.filter(isDated)) {
     const listed = byPlayer.get(transfer.playerId) ?? [];
 
     byPlayer.set(transfer.playerId, [...listed, transfer]);
@@ -194,6 +224,39 @@ export function usableTransfers<T extends StoredTransfer>(
           .slice(0, MAX_TRANSFERS_PER_PLAYER)
       : [];
   });
+}
+
+function isDated<T extends { completedDate: string | null }>(
+  transfer: T,
+): transfer is T & { completedDate: string } {
+  return transfer.completedDate !== null;
+}
+
+/** The transfers that usableTransfers does not give. */
+export function withheldTransfers(
+  transfers: readonly StoredTransfer[],
+): WithheldTransfer[] {
+  const given = new Set(usableTransfers(transfers));
+
+  return transfers
+    .filter((transfer) => !given.has(transfer))
+    .map(
+      ({
+        recordId,
+        source,
+        playerId,
+        fromClubId,
+        toClubId,
+        completedDate,
+      }) => ({
+        recordId,
+        source,
+        playerId,
+        fromClubId,
+        toClubId,
+        completedDate,
+      }),
+    );
 }
 
 function isUndefinedTable(error: unknown): boolean {

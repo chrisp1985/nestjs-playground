@@ -118,8 +118,8 @@ interface ClubAnalysis {
  *                           verified need becomes a recruitment role.
  *   2. candidate_selection  The application alone retrieves a bounded pool for
  *                           each role, scores every player, gathers standings
- *                           and recruitment evidence for all of them, applies
- *                           the policy and the club's configured recruitment
+ *                           and recruitment evidence for all of them, leaves
+ *                           out the club's own players, applies the policy and the club's configured recruitment
  *                           profile, and ranks (see selection/).
  *   3. explanation          The final list is put into words, by an LLM that
  *                           sees nothing else and can change nothing, or else
@@ -343,7 +343,11 @@ export class TransferAnalysisService {
             feasibility: this.feasibility,
           })
         : [];
-    const selection = rankPlayers(assessed, budgetEnforcement(criteria));
+    const selection = rankPlayers(
+      assessed,
+      criteria.clubId,
+      budgetEnforcement(criteria),
+    );
     const report = assembleReport({
       criteria,
       reportedGaps: draft.missingEvidence,

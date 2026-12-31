@@ -46,6 +46,7 @@ const parsed = {
   rivalries: [rivalry()],
   reputationAssessments: [reputation()],
   completedTransfers: [completedTransfer()],
+  withheldTransfers: [],
   availabilityReports: [availabilityReport()],
   datesOfBirth: [dateOfBirth()],
 };

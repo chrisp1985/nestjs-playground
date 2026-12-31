@@ -50,6 +50,7 @@ import {
   feeEstimate,
   recruitmentProfile,
   rivalry,
+  withheldTransfer,
 } from '../../../test/support/recruitment-evidence.fixtures.js';
 import { LeagueStandingsEvidenceService } from './competitive-context/league-standings-evidence.service.js';
 import { TransferFeasibilityService } from './feasibility/transfer-feasibility.service.js';
@@ -59,11 +60,17 @@ import {
   ConfiguredClubRecruitmentProfileSource,
   type ClubRecruitmentProfileSource,
 } from './recruitment-preference/club-recruitment-profile.source.js';
+import {
+  ApiFootballRecruitmentEvidenceSource,
+  STORED_TRANSFERS_SQL,
+} from './recruitment-evidence/api-football-recruitment-evidence.source.js';
 import { ConfiguredRecruitmentEvidenceSource } from './recruitment-evidence/configured-recruitment-evidence.source.js';
 import { RecruitmentEvidenceService } from './recruitment-evidence/recruitment-evidence.service.js';
+import type { WithheldTransfer } from './recruitment-evidence/recruitment-evidence.types.js';
 import type { RecruitmentEvidenceSource } from './recruitment-evidence/recruitment-evidence.source.js';
 import {
   noRecruitmentEvidence,
+  type CompletedTransfer,
   type RecruitmentEvidenceRecords,
 } from './recruitment-evidence/recruitment-evidence.types.js';
 import type { ReportFacts } from './narrative/recommendation-facts.js';
@@ -953,7 +960,7 @@ describe('candidate selection phase', () => {
       role: { position: 'striker', description: 'Leads the line.' },
       ranking: {
         policyId: 'recruitment_priority_tiers',
-        policyVersion: '1.1.0',
+        policyVersion: '1.2.0',
         tier: 'no_identified_barrier',
       },
     });
@@ -989,6 +996,8 @@ describe('candidate selection phase', () => {
         observedInOwnSquad: 1,
         unscorable: 1,
         scored: 5,
+        excludedAlreadyAtClub: 0,
+        excludedOnLoanFromClub: 0,
         ranked: 5,
         tiers: {
           no_identified_barrier: 5,
@@ -1565,6 +1574,974 @@ describe('recent transfers in the ranking', () => {
   });
 });
 
+describe('transfers that say where a player is now', () => {
+  const five = { ...REQUEST, recommendationCount: 5 };
+  // Everybody was last observed on 2026-08-27, Archer at c_p_archer.
+  const LAST_SEEN = '2026-08-27';
+  const move = (overrides: Partial<CompletedTransfer>) =>
+    completedTransfer({
+      playerId: 'p_archer',
+      fromClubId: 'c_p_archer',
+      toClubId: HOME,
+      completedDate: LAST_SEEN,
+      ...overrides,
+    });
+  const run = async (completedTransfers: CompletedTransfer[]) => {
+    const { result } = await setup({
+      evidence: { completedTransfers },
+      // Everybody else can be scored, so nothing but a transfer costs a place.
+      pool: POOL.filter((item) => item.playerId !== 'p_ennis'),
+    }).analyse(CLUB_STEPS, draft(), five);
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+
+    return result;
+  };
+  const archerOf = (result: TransferAnalysisResult) =>
+    result.recommendations.find((item) => item.player.playerId === 'p_archer');
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      now: new Date('2026-12-01T10:00:00Z'),
+      toFake: ['Date'],
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each<[string, CompletedTransfer[]]>([
+    ['after the last appearance', [move({ completedDate: '2026-08-28' })]],
+    ['on the day of the last appearance', [move({})]],
+    ['on loan', [move({ type: 'loan' })]],
+    ['back from a loan', [move({ type: 'loan_return' })]],
+    [
+      'at the end of a chain of one day',
+      [
+        move({ recordId: 'last', fromClubId: 'c_x' }),
+        move({ recordId: 'first', toClubId: 'c_x' }),
+      ],
+    ],
+  ])('leaves out a player who joined the club %s', async (_label, moves) => {
+    const result = await run(moves);
+
+    expect(ids(result)).toEqual(['p_tie_a', 'p_tie_b', 'p_brook', 'p_cole']);
+    expect(result.recruitment?.pool).toMatchObject({
+      scored: 5,
+      excludedAlreadyAtClub: 1,
+      excludedSellingClub: 0,
+      ranked: 4,
+    });
+    expect(result.shortfall?.causes).toEqual([
+      {
+        code: 'already_at_club',
+        statement: expect.stringContaining(
+          '1 of the players with enough football evidence is documented',
+        ),
+      },
+    ]);
+    expect(result.executiveSummary).toContain('1 of those scored was left out');
+    expect(result.executiveSummary).not.toContain('excluded by policy');
+    expect(JSON.stringify(result.recommendations)).not.toContain('p_archer');
+  });
+
+  it.each<[string, CompletedTransfer[]]>([
+    [
+      'was observed elsewhere on a later day',
+      [move({ completedDate: '2026-08-26' })],
+    ],
+    [
+      'has moved on since',
+      [
+        move({ recordId: 'joined' }),
+        move({
+          recordId: 'left',
+          fromClubId: HOME,
+          toClubId: 'c_x',
+          completedDate: '2026-09-01',
+        }),
+      ],
+    ],
+    [
+      'only passed through the club',
+      [
+        move({ recordId: 'joined' }),
+        move({ recordId: 'left', fromClubId: HOME, toClubId: 'c_x' }),
+      ],
+    ],
+    [
+      'has sources that disagree',
+      [
+        move({ recordId: 'a' }),
+        move({ recordId: 'b', source: 'Another Source', toClubId: 'c_x' }),
+      ],
+    ],
+    [
+      'has a chain with a missing link',
+      [
+        move({ recordId: 'a', fromClubId: null, toClubId: 'c_x' }),
+        move({ recordId: 'b', fromClubId: 'c_x' }),
+      ],
+    ],
+    [
+      'has only a record dated after the assessment',
+      [move({ completedDate: '2026-12-02', asOfDate: '2026-12-02' })],
+    ],
+  ])('keeps a player who %s', async (_label, moves) => {
+    const result = await run(moves);
+
+    expect(archerOf(result)).toBeDefined();
+    expect(result.recruitment?.pool.excludedAlreadyAtClub).toBe(0);
+    expect(result.shortfall).toBeNull();
+  });
+
+  it('keeps a player with a later transfer to an unidentified club', async () => {
+    const withheld = (completedDate: string) =>
+      setup({
+        evidence: {
+          completedTransfers: [move({})],
+          withheldTransfers: [
+            withheldTransfer({ playerId: 'p_archer', completedDate }),
+          ],
+        },
+      }).analyse(CLUB_STEPS, draft(), five);
+    const { result } = await withheld('2026-08-31');
+
+    expect(parseTransferAnalysisResult(result)).toEqual(result);
+    expect(archerOf(result)).toMatchObject({
+      ranking: {
+        tier: 'needs_review',
+        reasons: [
+          { code: 'conflicting_transfer_records' },
+          { code: 'no_adverse_signal_identified' },
+        ],
+      },
+      feasibility: {
+        signals: {
+          recentTransfer: { reason: 'later_transfer_unidentified' },
+        },
+      },
+    });
+    expect(result.recruitment?.pool.excludedAlreadyAtClub).toBe(0);
+
+    // On the same date it may be the same move, which is not certain either.
+    const sameDay = await withheld(LAST_SEEN);
+
+    expect(archerOf(sameDay.result)?.ranking?.tier).toBe('needs_review');
+    // An earlier one says nothing about where the player is now.
+    expect(archerOf((await withheld('2026-08-01')).result)).toBeUndefined();
+  });
+
+  describe('and who owns them', () => {
+    const BORROWER = 'c_p_archer';
+    const loan = (overrides: Partial<CompletedTransfer> = {}) =>
+      move({
+        recordId: 'loan',
+        fromClubId: HOME,
+        toClubId: BORROWER,
+        completedDate: '2026-08-01',
+        type: 'loan',
+        ...overrides,
+      });
+    const earlier = (overrides: Partial<CompletedTransfer>) =>
+      move({
+        recordId: 'earlier',
+        fromClubId: 'c_x',
+        completedDate: '2025-07-01',
+        ...overrides,
+      });
+
+    const signed = earlier({ type: 'permanent' });
+    const other = 'Another Source';
+    const older = (count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        earlier({
+          recordId: `old-${index}`,
+          fromClubId: null,
+          toClubId: `c_${index}`,
+          completedDate: `${2010 + index}-07-01`,
+        }),
+      );
+
+    it.each<[string, CompletedTransfer[]]>([
+      ['after signing them', [signed, loan()]],
+      [
+        'since the first day of the season',
+        [signed, loan({ completedDate: '2026-07-01' })],
+      ],
+      [
+        'on the day of an appearance elsewhere',
+        [signed, loan({ toClubId: 'c_y', completedDate: LAST_SEEN })],
+      ],
+      [
+        'after a move of unstated type',
+        [earlier({ type: 'not_stated' }), loan()],
+      ],
+      [
+        'after signing them, and an earlier loan and its return',
+        [
+          signed,
+          loan({ recordId: 'l', completedDate: '2025-09-01' }),
+          move({
+            recordId: 'r',
+            fromClubId: BORROWER,
+            type: 'loan_return',
+            completedDate: '2026-01-10',
+          }),
+          loan(),
+        ],
+      ],
+      [
+        'after an earlier loan without a recorded return',
+        [
+          signed,
+          loan({ recordId: 'l', toClubId: 'c_y', completedDate: '2025-09-01' }),
+          loan(),
+        ],
+      ],
+      [
+        'after borrowing them first, and then signing them',
+        [
+          earlier({ type: 'loan' }),
+          earlier({
+            recordId: 'bought',
+            type: 'permanent',
+            completedDate: '2026-01-10',
+          }),
+          loan(),
+        ],
+      ],
+      [
+        'on the day they signed',
+        [earlier({ completedDate: '2026-08-01' }), loan()],
+      ],
+      [
+        'after selling them and buying them back',
+        [
+          signed,
+          earlier({
+            recordId: 'sold',
+            type: 'permanent',
+            fromClubId: HOME,
+            toClubId: 'c_y',
+            completedDate: '2025-09-01',
+          }),
+          earlier({
+            recordId: 'back',
+            type: 'not_stated',
+            fromClubId: 'c_y',
+            completedDate: '2026-01-10',
+          }),
+          loan(),
+        ],
+      ],
+      [
+        'after one transfer fewer than are quoted',
+        [...older(7), signed, loan()],
+      ],
+      [
+        'by two sources',
+        [signed, loan(), loan({ recordId: 'b', source: other })],
+      ],
+    ])('leaves out a player lent by the club %s', async (_label, moves) => {
+      const result = await run(moves);
+
+      expect(archerOf(result)).toBeUndefined();
+      expect(result.recruitment?.pool).toMatchObject({
+        scored: 5,
+        excludedAlreadyAtClub: 0,
+        excludedOnLoanFromClub: 1,
+        ranked: 4,
+      });
+      expect(result.shortfall?.causes).toEqual([
+        {
+          code: 'on_loan_from_club',
+          statement: expect.stringMatching(
+            /signed by the recruiting club and lent out this season\..*not confirmed/,
+          ),
+        },
+      ]);
+      expect(result.executiveSummary).toContain(
+        'no loan end date is held to confirm',
+      );
+    });
+
+    it.each<[string, CompletedTransfer[]]>([
+      [
+        'was then sold to the borrower',
+        [
+          signed,
+          loan(),
+          loan({
+            recordId: 'sale',
+            type: 'permanent',
+            completedDate: '2026-08-20',
+          }),
+        ],
+      ],
+      [
+        'then moved on to a third club',
+        [
+          signed,
+          loan(),
+          loan({
+            recordId: 'next',
+            fromClubId: BORROWER,
+            toClubId: 'c_y',
+            completedDate: '2026-09-01',
+          }),
+        ],
+      ],
+      [
+        'was lent out again by the borrower, whoever owns them',
+        [
+          signed,
+          loan(),
+          loan({
+            recordId: 'next',
+            fromClubId: BORROWER,
+            toClubId: 'c_y',
+            type: 'loan',
+            completedDate: '2026-09-01',
+          }),
+        ],
+      ],
+      ['was lent last season', [signed, loan({ completedDate: '2026-06-30' })]],
+      ['was lent by the club, with no signing documented', [loan()]],
+      [
+        'came back from a loan, with no signing documented',
+        [earlier({ type: 'loan_return' }), loan()],
+      ],
+      ...(['loan_return', 'not_stated'] as const).map(
+        (type): [string, CompletedTransfer[]] => [
+          `was borrowed, lent on, and returned as ${type}`,
+          [
+            earlier({ type: 'loan' }),
+            loan({ recordId: 'l', completedDate: '2025-09-01' }),
+            move({
+              recordId: 'r',
+              fromClubId: type === 'not_stated' ? null : BORROWER,
+              type,
+              completedDate: '2026-01-10',
+            }),
+            loan(),
+          ],
+        ],
+      ),
+      ...[
+        ['2025-07-01', '2025-07-02'],
+        ['2025-07-02', '2025-07-01'],
+      ].map(([borrowed, bought]): [string, CompletedTransfer[]] => [
+        `was borrowed on ${borrowed} and signed on ${bought}, by different sources`,
+        [
+          earlier({ type: 'loan', completedDate: borrowed }),
+          earlier({
+            recordId: 'b',
+            source: other,
+            type: 'permanent',
+            completedDate: bought,
+          }),
+          loan(),
+        ],
+      ]),
+      [
+        'was sold before the signing, by a source that dates it differently',
+        [
+          signed,
+          earlier({
+            recordId: 'b',
+            source: other,
+            fromClubId: HOME,
+            toClubId: 'c_y',
+            completedDate: '2025-06-30',
+          }),
+          loan(),
+        ],
+      ],
+      [
+        'left in a way not stated and came back, perhaps from a loan',
+        [
+          signed,
+          earlier({
+            recordId: 'left',
+            type: 'not_stated',
+            fromClubId: HOME,
+            toClubId: 'c_y',
+            completedDate: '2025-09-01',
+          }),
+          earlier({
+            recordId: 'back',
+            type: 'not_stated',
+            fromClubId: 'c_y',
+            completedDate: '2026-01-10',
+          }),
+          loan(),
+        ],
+      ],
+      ['has as many transfers as are quoted', [...older(8), signed, loan()]],
+      ['was seen at a third club since', [signed, loan({ toClubId: 'c_y' })]],
+      ['was lent by another club', [signed, loan({ fromClubId: 'c_x' })]],
+      ['was lent by a club not given', [signed, loan({ fromClubId: null })]],
+      [
+        'left by a move of unstated type',
+        [signed, loan({ type: 'not_stated' })],
+      ],
+      [
+        'was only borrowed by the club itself',
+        [earlier({ type: 'loan' }), loan()],
+      ],
+      [
+        'had been sold by the club, without a return',
+        [earlier({ fromClubId: HOME, toClubId: 'c_x' }), loan()],
+      ],
+      [
+        'has sources that disagree on the borrower',
+        [
+          signed,
+          loan(),
+          loan({ recordId: 'b', source: 'Another Source', toClubId: 'c_y' }),
+        ],
+      ],
+      [
+        'has sources that disagree on whether it was a loan',
+        [
+          signed,
+          loan(),
+          loan({ recordId: 'b', source: 'Another Source', type: 'permanent' }),
+        ],
+      ],
+      [
+        'has sources that disagree on how they joined',
+        [
+          earlier({ type: 'permanent' }),
+          earlier({ recordId: 'b', source: 'Another Source', type: 'loan' }),
+          loan(),
+        ],
+      ],
+    ])('keeps a player who %s', async (_label, moves) => {
+      const result = await run(moves);
+
+      expect(archerOf(result)).toBeDefined();
+      expect(result.recruitment?.pool).toMatchObject({
+        excludedAlreadyAtClub: 0,
+        excludedOnLoanFromClub: 0,
+      });
+    });
+
+    it('counts a player whose loan has ended as at the club', async () => {
+      const back = move({
+        recordId: 'back',
+        fromClubId: BORROWER,
+        type: 'loan_return',
+        completedDate: '2026-09-01',
+      });
+
+      expect(
+        (await run([signed, loan(), back])).recruitment?.pool,
+      ).toMatchObject({
+        excludedAlreadyAtClub: 1,
+        excludedOnLoanFromClub: 0,
+      });
+    });
+
+    it('keeps a player with a later transfer to an unidentified club', async () => {
+      const { result } = await setup({
+        evidence: {
+          completedTransfers: [signed, loan()],
+          withheldTransfers: [
+            withheldTransfer({
+              playerId: 'p_archer',
+              completedDate: '2026-09-01',
+            }),
+          ],
+        },
+      }).analyse(CLUB_STEPS, draft(), five);
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(archerOf(result)).toBeDefined();
+    });
+
+    describe('with earlier transfers from API-Football', () => {
+      /** The evidence for stored rows, as the application reads them. */
+      const evidenceOf = async (
+        rows: (Omit<CompletedTransfer, 'toClubId' | 'completedDate'> &
+          Pick<WithheldTransfer, 'toClubId' | 'completedDate'>)[],
+        file: CompletedTransfer[] = [],
+      ) => {
+        const { completedTransfers, withheldTransfers } =
+          await new ApiFootballRecruitmentEvidenceSource({
+            query: vi.fn(async (sql: string): Promise<any> =>
+              sql === STORED_TRANSFERS_SQL
+                ? rows.map((row) => ({ ...row, providerType: null }))
+                : [],
+            ),
+          }).findEvidence({ clubIds: [], playerIds: ['p_archer'] });
+
+        return {
+          completedTransfers: [...file, ...completedTransfers],
+          withheldTransfers,
+        };
+      };
+      const analyse = async (
+        evidence: Awaited<ReturnType<typeof evidenceOf>>,
+      ) => {
+        const { result } = await setup({ evidence }).analyse(
+          CLUB_STEPS,
+          draft(),
+          five,
+        );
+
+        expect(parseTransferAnalysisResult(result)).toEqual(result);
+
+        return result;
+      };
+      const bought = (date: string) => earlier({ completedDate: date });
+      const elsewhere = (
+        toClubId: string | null,
+        date: string | null,
+        fromClubId: string | null = HOME,
+      ) => ({
+        ...earlier({ recordId: 'elsewhere', fromClubId }),
+        source: 'API-Football',
+        toClubId,
+        completedDate: date,
+      });
+
+      it.each(['c_y', null])(
+        'keeps a player the club sold before the loan, to club %j',
+        async (toClubId) => {
+          const result = await analyse(
+            await evidenceOf([
+              bought('2023-07-01'),
+              elsewhere(toClubId, '2025-07-01'),
+              loan(),
+            ]),
+          );
+
+          expect(archerOf(result)).toBeDefined();
+        },
+      );
+
+      it.each([BORROWER, null])(
+        'keeps a player another source has sold just before the loan, to club %j',
+        async (toClubId) => {
+          const result = await analyse(
+            await evidenceOf(
+              [elsewhere(toClubId, '2026-07-31')],
+              [bought('2023-07-01'), loan()],
+            ),
+          );
+
+          expect(archerOf(result)).toBeDefined();
+        },
+      );
+
+      it.each(['c_y', null])(
+        'keeps a player whose sale, to club %j, another source dates before the signing',
+        async (toClubId) => {
+          for (const fromClubId of [HOME, null]) {
+            const result = await analyse(
+              await evidenceOf(
+                [elsewhere(toClubId, '2025-06-30', fromClubId)],
+                [signed, loan()],
+              ),
+            );
+
+            expect(archerOf(result)).toBeDefined();
+          }
+        },
+      );
+
+      it.each(['c_y', null])(
+        'keeps a player with an undated transfer, to club %j',
+        async (toClubId) => {
+          const result = await analyse(
+            await evidenceOf([signed, elsewhere(toClubId, null), loan()]),
+          );
+
+          expect(archerOf(result)).toBeDefined();
+        },
+      );
+
+      it('keeps a borrowed player back from a loan to an unidentified club', async () => {
+        const result = await analyse(
+          await evidenceOf([
+            earlier({ type: 'loan' }),
+            elsewhere(null, '2025-09-01'),
+            earlier({
+              recordId: 'back',
+              fromClubId: null,
+              type: 'not_stated',
+              completedDate: '2026-01-10',
+            }),
+            loan(),
+          ]),
+        );
+
+        expect(archerOf(result)).toBeDefined();
+      });
+
+      it.each([
+        ['2023-06-30', 'c_x', false],
+        ['2023-06-30', null, false],
+        ['2023-07-01', HOME, true],
+      ])(
+        'signed on 2023-07-01, after a move on %s from %j to an unidentified club, stays in: %s',
+        async (date, from, kept) => {
+          const result = await analyse(
+            await evidenceOf([
+              bought('2023-07-01'),
+              { ...elsewhere(null, date, from), source: signed.source },
+              loan(),
+            ]),
+          );
+
+          expect(archerOf(result) !== undefined).toBe(kept);
+        },
+      );
+
+      it('stores what kept the player in, and rechecks by it', async () => {
+        const result = structuredClone(
+          await analyse(
+            await evidenceOf([
+              bought('2023-07-01'),
+              elsewhere(null, '2025-07-01'),
+              loan(),
+            ]),
+          ),
+        );
+        const { recentTransfer } = archerOf(result)!.feasibility!.signals;
+        const [stored] = recentTransfer.withheldTransfers!;
+        const rejected = (issue: RegExp) =>
+          expect(() => parseTransferAnalysisResult(result)).toThrow(issue);
+
+        // No gap in where the player is: the loan is later.
+        expect(recentTransfer).toMatchObject({
+          status: 'recent_transfer',
+          reason: null,
+        });
+        expect(stored).toEqual({
+          recordId: 'elsewhere',
+          source: 'API-Football',
+          playerId: 'p_archer',
+          fromClubId: HOME,
+          toClubId: null,
+          completedDate: '2025-07-01',
+        });
+
+        recentTransfer.withheldTransfers = [];
+        rejected(/is documented as signed and lent out by the recruiting club/);
+
+        recentTransfer.withheldTransfers = [
+          { ...stored, completedDate: '2026-09-01' },
+        ];
+        rejected(/recentTransfer\.status must be "conflicting"/);
+
+        recentTransfer.withheldTransfers = [
+          { ...stored, completedDate: 'soon' },
+        ];
+        rejected(/withheldTransfers\[0\]\.completedDate/);
+
+        recentTransfer.withheldTransfers = [{ ...stored, playerId: 'p_brook' }];
+        rejected(/quotes evidence about another player/);
+
+        delete recentTransfer.withheldTransfers;
+        rejected(/must have withheldTransfers/);
+      });
+    });
+
+    it('explains an empty list by loans, and a result must say so', async () => {
+      const players = ['p_archer', 'p_tie_a', 'p_tie_b', 'p_brook', 'p_cole'];
+      const result = structuredClone(
+        await run(
+          players.flatMap((playerId) => [
+            { ...signed, recordId: `signed-${playerId}`, playerId },
+            loan({
+              recordId: `loan-${playerId}`,
+              playerId,
+              completedDate: LAST_SEEN,
+            }),
+          ]),
+        ),
+      );
+
+      expect(result).toMatchObject({
+        outcome: 'insufficient_evidence',
+        missingEvidence: [],
+        shortfall: { causes: [{ code: 'on_loan_from_club' }] },
+      });
+
+      result.shortfall!.causes![0].code = 'pool_truncated';
+
+      expect(() => parseTransferAnalysisResult(result)).toThrow(
+        /shortfall\.causes having on_loan_from_club/,
+      );
+    });
+
+    it.each<[string, (result: TransferAnalysisResult) => void, RegExp]>([
+      [
+        'a recommended player who was lent out by the club',
+        (result) => {
+          for (const item of archerOf(result)!.feasibility!.signals
+            .recentTransfer.evidence) {
+            item.fromClubId = item.type === 'loan' ? HOME : item.fromClubId;
+          }
+        },
+        /is documented as signed and lent out by the recruiting club/,
+      ],
+      [
+        'a missing count',
+        (result) => {
+          delete result.recruitment!.pool.excludedOnLoanFromClub;
+        },
+        /must have excludedOnLoanFromClub under ranking policy 1\.2\.0/,
+      ],
+      [
+        'a count that does not add up',
+        (result) => {
+          result.recruitment!.pool.excludedOnLoanFromClub = 1;
+        },
+        /scored does not add up/,
+      ],
+    ])('rejects %s in a stored result', async (_label, edit, issue) => {
+      const result = structuredClone(
+        await run([signed, loan({ fromClubId: 'c_x' })]),
+      );
+
+      edit(result);
+
+      expect(() => parseTransferAnalysisResult(result)).toThrow(issue);
+    });
+  });
+
+  it.each([9, 10])(
+    'keeps a player whose latest club is unidentified, beside %i undated transfers',
+    async (undated) => {
+      const { result } = await setup({
+        evidence: {
+          completedTransfers: [move({})],
+          withheldTransfers: [
+            ...Array.from({ length: undated }, (_, index) =>
+              withheldTransfer({
+                recordId: `a-${index}`,
+                playerId: 'p_archer',
+                completedDate: null,
+              }),
+            ),
+            withheldTransfer({
+              playerId: 'p_archer',
+              completedDate: '2026-09-01',
+            }),
+          ],
+        },
+      }).analyse(CLUB_STEPS, draft(), five);
+      const { signals, limitations } = archerOf(result)!.feasibility!;
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
+      expect(signals.recentTransfer.reason).toBe('later_transfer_unidentified');
+      expect(signals.recentTransfer.withheldTransfers).toHaveLength(10);
+      expect(limitations.join(' ').includes('most recent records')).toBe(
+        undated === 10,
+      );
+    },
+  );
+
+  it('explains an empty list by it, and claims no missing evidence', async () => {
+    const result = await run(
+      ['p_archer', 'p_tie_a', 'p_tie_b', 'p_brook', 'p_cole'].map((playerId) =>
+        move({ recordId: playerId, playerId }),
+      ),
+    );
+
+    expect(result).toMatchObject({
+      outcome: 'insufficient_evidence',
+      missingEvidence: [],
+      shortfall: { causes: [{ code: 'already_at_club' }] },
+    });
+  });
+
+  it('ranks a player back from loan by score, unlike a recent signing', async () => {
+    const back = move({ toClubId: 'c_p_archer', fromClubId: 'c_x' });
+    const [returned, signed] = [
+      await run([{ ...back, type: 'loan_return' }]),
+      await run([{ ...back, type: 'permanent' }]),
+    ];
+
+    expect(archerOf(returned)).toMatchObject({
+      rank: 1,
+      ranking: {
+        tier: 'no_identified_barrier',
+        reasons: [{ code: 'no_adverse_signal_identified' }],
+      },
+      feasibility: { signals: { recentTransfer: { status: 'loan_return' } } },
+    });
+    expect(archerOf(signed)).toMatchObject({
+      rank: 5,
+      ranking: { reasons: [{ code: 'recent_transfer' }] },
+    });
+    expect(archerOf(returned)?.suitability).toEqual(
+      archerOf(signed)?.suitability,
+    );
+  });
+
+  describe('in stored results', () => {
+    const chain = [
+      move({ recordId: 'a', fromClubId: 'c_x', toClubId: 'c_y' }),
+      move({ recordId: 'b', fromClubId: 'c_y', toClubId: 'c_z' }),
+    ];
+
+    /** Archer's chain as ranking policy 1.1.0 judged and stored it. */
+    async function stored(): Promise<TransferAnalysisResult> {
+      const older = structuredClone(await run(chain));
+      const { pool, rankingPolicy } = older.recruitment!;
+
+      rankingPolicy.version = '1.1.0';
+      delete pool.excludedAlreadyAtClub;
+      delete pool.excludedOnLoanFromClub;
+      pool.tiers.documented_adverse_signals--;
+      pool.tiers.needs_review++;
+
+      for (const item of older.recommendations) {
+        delete item.feasibility!.signals.recentTransfer.withheldTransfers;
+        item.ranking!.policyVersion = '1.1.0';
+      }
+
+      const archer = archerOf(older)!;
+
+      archer.feasibility!.signals.recentTransfer.status = 'conflicting';
+      archer.ranking!.tier = 'needs_review';
+      archer.ranking!.reasons = [
+        { code: 'conflicting_transfer_records', statement: 'Two clubs.' },
+        { code: 'no_adverse_signal_identified', statement: 'None.' },
+      ];
+
+      return older;
+    }
+
+    it('checks a result of policy 1.1.0 by its own rules', async () => {
+      const older = await stored();
+
+      expect(parseTransferAnalysisResult(older)).toEqual(older);
+
+      archerOf(older)!.feasibility!.signals.recentTransfer.status =
+        'recent_transfer';
+
+      expect(() => parseTransferAnalysisResult(older)).toThrow(
+        /recentTransfer\.status must be "conflicting"/,
+      );
+    });
+
+    it('keeps the policy flags of 1.1.0, for every club of a chain', async () => {
+      const older = await stored();
+
+      older.criteria.recruitmentPolicy = {
+        maxFeePerPlayerGbp: null,
+        excludedSellingClubIds: ['c_y'],
+      };
+
+      for (const item of older.recommendations) {
+        item.feasibility!.policy = {
+          status: 'no_restriction_found',
+          appliedToSelection: true,
+          flags: [],
+        };
+      }
+
+      const archer = archerOf(older)!;
+
+      archer.feasibility!.policy = {
+        status: 'needs_review',
+        appliedToSelection: true,
+        flags: [
+          {
+            code: 'possible_excluded_selling_club',
+            strength: 'indicative',
+            clubIds: ['c_y'],
+            statement: 'Perhaps there.',
+          },
+        ],
+      };
+      archer.ranking!.reasons.unshift({
+        code: 'possible_excluded_selling_club',
+        statement: 'Perhaps there.',
+      });
+
+      expect(parseTransferAnalysisResult(older)).toEqual(older);
+    });
+
+    it('does not hold the new exclusion against policy 1.1.0', async () => {
+      const older = await stored();
+      const { recentTransfer } = archerOf(older)!.feasibility!.signals;
+
+      for (const item of recentTransfer.evidence) {
+        item.toClubId = HOME;
+      }
+
+      recentTransfer.status = 'recent_transfer';
+      archerOf(older)!.ranking!.tier = 'documented_adverse_signals';
+      archerOf(older)!.ranking!.reasons = [
+        { code: 'recent_transfer', statement: 'Recent.' },
+      ];
+      older.recruitment!.pool.tiers.documented_adverse_signals++;
+      older.recruitment!.pool.tiers.needs_review--;
+
+      expect(parseTransferAnalysisResult(older)).toEqual(older);
+    });
+
+    it.each<[string, (result: TransferAnalysisResult) => void, RegExp]>([
+      [
+        'the old finding for a chain',
+        (result) => {
+          archerOf(result)!.feasibility!.signals.recentTransfer.status =
+            'conflicting';
+        },
+        /recentTransfer\.status must be "recent_transfer"/,
+      ],
+      [
+        'a player who is already at the recruiting club',
+        (result) => {
+          for (const item of archerOf(result)!.feasibility!.signals
+            .recentTransfer.evidence) {
+            item.toClubId = HOME;
+          }
+        },
+        /is documented as already at the recruiting club/,
+      ],
+      [
+        'a missing count of players already at the club',
+        (result) => {
+          delete result.recruitment!.pool.excludedAlreadyAtClub;
+        },
+        /must have excludedAlreadyAtClub under ranking policy 1\.2\.0/,
+      ],
+      [
+        'a count that does not add up',
+        (result) => {
+          result.recruitment!.pool.excludedAlreadyAtClub = 1;
+        },
+        /scored does not add up/,
+      ],
+    ])('rejects %s in a current result', async (_label, edit, issue) => {
+      const result = structuredClone(await run(chain));
+
+      edit(result);
+
+      expect(() => parseTransferAnalysisResult(result)).toThrow(issue);
+    });
+
+    it('rejects a shortfall that hides who was already at the club', async () => {
+      const result = structuredClone(await run([move({})]));
+
+      result.shortfall!.causes![0].code = 'pool_truncated';
+
+      expect(() => parseTransferAnalysisResult(result)).toThrow(
+        /shortfall\.causes having already_at_club/,
+      );
+    });
+  });
+});
+
 describe('club recruitment profiles', () => {
   const five = { ...REQUEST, recommendationCount: 5 };
   // Without a preference: archer, tie_a, tie_b, brook, cole.
@@ -1844,8 +2821,11 @@ describe('club recruitment profiles', () => {
       const older = structuredClone(result);
 
       older.recruitment!.rankingPolicy.version = '1.0.0';
+      delete older.recruitment!.pool.excludedAlreadyAtClub;
+      delete older.recruitment!.pool.excludedOnLoanFromClub;
 
       for (const item of older.recommendations) {
+        delete item.feasibility!.signals.recentTransfer.withheldTransfers;
         item.ranking!.policyVersion = '1.0.0';
         delete item.recruitmentPreference;
       }
@@ -1961,6 +2941,52 @@ describe('explanation phase', () => {
       outputTokens: 40,
     });
   });
+
+  it.each([
+    ['loan', true],
+    ['not_stated', false],
+  ] as const)(
+    'after a %s by the club, says that the loan is not confirmed: %s',
+    async (type, said) => {
+      vi.useFakeTimers({
+        now: new Date('2026-12-01T10:00:00Z'),
+        toFake: ['Date'],
+      });
+
+      try {
+        const ofArcher = { playerId: 'p_archer', type };
+        const { result } = await setup({
+          narrative: narrate,
+          evidence: {
+            completedTransfers: [
+              completedTransfer({
+                ...ofArcher,
+                recordId: 'signed',
+                type: 'permanent',
+                toClubId: HOME,
+                completedDate: '2025-07-01',
+              }),
+              completedTransfer({
+                ...ofArcher,
+                recordId: 'loan',
+                fromClubId: HOME,
+                toClubId: 'c_p_archer',
+                completedDate: '2026-08-01',
+              }),
+            ],
+          },
+        }).analyse(CLUB_STEPS, draft());
+
+        expect(result.recruitment?.narrative.source).toBe('llm');
+        expect(parseTransferAnalysisResult(result)).toEqual(result);
+        expect(
+          result.executiveSummary.includes('no loan end date is held'),
+        ).toBe(said);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   const untold = (result: TransferAnalysisResult) => ({
     ...result,

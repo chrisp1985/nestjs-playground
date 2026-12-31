@@ -1,7 +1,12 @@
 import type { TransferFeasibilityAssessment } from '../feasibility/transfer-feasibility.dto.js';
 import {
+  documentedAtClub,
+  documentedOnLoanFrom,
+} from '../feasibility/transfer-feasibility.rules.js';
+import {
   CONFIDENCE_LEVELS,
   type ConfidenceLevel,
+  type RecommendationObservedClub,
 } from '../transfer-analysis.dto.js';
 import {
   ADVERSE_REASON_CODES,
@@ -19,8 +24,11 @@ import {
  * HEURISTIC, NOT CALIBRATED. It orders players for a recruiter's attention;
  * it is not a probability that a transfer succeeds.
  *
- *   0. Restrictions. A player last observed only at excluded clubs is left
- *      out. With strict enforcement, so is one whose current, non-conflicting
+ *   0. Restrictions. A player whose latest documented transfer ends at the
+ *      recruiting club is left out, unless they were observed elsewhere on a
+ *      later day: they are already there. So is one documented as signed by
+ *      it and lent out this season. So is one last observed only at
+ *      excluded clubs. With strict enforcement, so is one whose current, non-conflicting
  *      fee estimates lie wholly above the requested maximum.
  *   1. Tier (RANKING_TIERS). One documented adverse signal is enough for the
  *      last tier, whatever else is known: signals are not weighed against
@@ -35,7 +43,8 @@ import {
  * Missing evidence is never an adverse signal. It matters only where the
  * request asks a question that it leaves open: an unknown fee needs review
  * when a maximum was requested, and is ignored otherwise. Unknown rivalry,
- * reputation, availability or transfer history never changes a tier.
+ * reputation, availability or transfer history never changes a tier. Neither
+ * does a return from loan, which is no signing.
  *
  * A preference can therefore neither lift a restriction nor move anybody to
  * another tier, whatever its strength, and an age excludes nobody.
@@ -49,44 +58,93 @@ import {
  *
  *   1.0.0  Tiers, without recruitment preferences.
  *   1.1.0  Adds the preference adjustment within a tier.
+ *   1.2.0  Leaves out players documented as already at the recruiting club, or
+ *          as signed by it and lent out this season,
+ *          tells loan returns from signings, and follows several transfers of
+ *          one day where their order is certain.
  */
 export const RECRUITMENT_RANKING_POLICY = {
   id: 'recruitment_priority_tiers',
-  version: '1.1.0',
+  version: '1.2.0',
   description:
-    'Players are ordered by tier: no identified barrier, then needs review, then documented adverse signals. Within a tier the order is suitability score, plus a bounded adjustment where a recruitment profile is configured for the club, then evidence confidence, observed minutes and player id. The tiers and the adjustment are uncalibrated heuristics and leave the suitability score unchanged.',
+    'Players documented as already at the recruiting club, or as signed by it and lent out this season, are left out. No end date is held for a loan, so whether one is still running is not confirmed. The others are ordered by tier: no identified barrier, then needs review, then documented adverse signals. Within a tier the order is suitability score, plus a bounded adjustment where a recruitment profile is configured for the club, then evidence confidence, observed minutes and player id. The tiers and the adjustment are uncalibrated heuristics and leave the suitability score unchanged.',
 } as const;
 
-const PREVIOUS_VERSIONS: readonly string[] = ['1.0.0'];
+/** What a policy version applied beyond the tiers, which all of them share. */
+export interface RankingPolicyFeatures {
+  /** The adjustment for the club's recruitment profile. */
+  preference: boolean;
+  /**
+   * The transfer rules of 1.2.0, and with them the exclusion of the
+   * recruiting club's own players.
+   */
+  transferSequence: boolean;
+}
 
-/**
- * What a policy version applied beyond the tiers, which are the same in all
- * of them. Null for a version these rules cannot check.
- */
+const PREVIOUS_VERSIONS: ReadonlyMap<string, RankingPolicyFeatures> = new Map([
+  ['1.0.0', { preference: false, transferSequence: false }],
+  ['1.1.0', { preference: true, transferSequence: false }],
+]);
+
+/** Null for a version these rules cannot check. */
 export function rankingPolicyFeatures(
   policyId: string,
   policyVersion: string,
-): { preference: boolean } | null {
+): RankingPolicyFeatures | null {
   if (policyId !== RECRUITMENT_RANKING_POLICY.id) {
     return null;
   }
 
   if (policyVersion === RECRUITMENT_RANKING_POLICY.version) {
-    return { preference: true };
+    return { preference: true, transferSequence: true };
   }
 
-  return PREVIOUS_VERSIONS.includes(policyVersion)
-    ? { preference: false }
-    : null;
+  return PREVIOUS_VERSIONS.get(policyVersion) ?? null;
 }
 
-export type Restriction = 'excluded_selling_club' | 'above_fee_cap';
+/** The recruiting club's own players, whatever the request's policy. */
+export type OwnPlayerRestriction =
+  'already_at_recruiting_club' | 'on_loan_from_recruiting_club';
+
+export type PolicyRestriction = 'excluded_selling_club' | 'above_fee_cap';
+
+export type Restriction = OwnPlayerRestriction | PolicyRestriction;
+
+/** Why nobody has to recruit the player; null unless that is documented. */
+export function ownPlayerRestriction(
+  recruitingClubId: string,
+  observed: Pick<RecommendationObservedClub, 'clubs' | 'lastAppearanceDate'>,
+  {
+    assessedOn,
+    signals,
+  }: Pick<TransferFeasibilityAssessment, 'assessedOn' | 'signals'>,
+): OwnPlayerRestriction | null {
+  const { reason, evidence, withheldTransfers } = signals.recentTransfer;
+
+  if (reason === 'later_transfer_unidentified') {
+    return null;
+  }
+
+  if (documentedAtClub(recruitingClubId, observed, evidence)) {
+    return 'already_at_recruiting_club';
+  }
+
+  return documentedOnLoanFrom(
+    recruitingClubId,
+    observed,
+    evidence,
+    withheldTransfers ?? [],
+    assessedOn,
+  )
+    ? 'on_loan_from_recruiting_club'
+    : null;
+}
 
 /** Why the requested policy leaves the player out; null when it does not. */
 export function restrictionOf(
   { policy, fee }: Pick<TransferFeasibilityAssessment, 'policy' | 'fee'>,
   enforcement: BudgetEnforcement | null,
-): Restriction | null {
+): PolicyRestriction | null {
   if (policy.flags.some((flag) => flag.code === 'excluded_selling_club')) {
     return 'excluded_selling_club';
   }

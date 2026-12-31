@@ -269,10 +269,18 @@ function selectionStatement({
   requested,
 }: NarrativeSubject): string {
   const excluded = pool.excludedSellingClub + pool.excludedAboveFeeCap;
+  const joined = pool.excludedAlreadyAtClub ?? 0;
+  const lent = pool.excludedOnLoanFromClub ?? 0;
 
   return [
     `Of ${count(pool.distinctPlayers, 'player', 'players')} considered, ${pool.scored} had enough evidence to be scored`,
     excluded > 0 ? ` and ${excluded} of those were excluded by policy` : '',
+    joined > 0
+      ? `. ${joined} of those scored ${joined === 1 ? 'was' : 'were'} left out as documented to have already moved to the club`
+      : '',
+    lent > 0
+      ? `. ${lent} of those scored ${lent === 1 ? 'was' : 'were'} left out as documented to have been signed by the club and lent out this season, though no loan end date is held to confirm that ${lent === 1 ? 'the loan is' : 'the loans are'} still running`
+      : '',
     `. ${recommendations.length} of ${requested} requested recommendations are made.`,
   ].join('');
 }

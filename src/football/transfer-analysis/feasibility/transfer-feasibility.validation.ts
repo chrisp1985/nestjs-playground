@@ -20,6 +20,7 @@ import {
 import type {
   ClubReputationAssessment,
   EvidenceProvenance,
+  WithheldTransfer,
 } from '../recruitment-evidence/recruitment-evidence.types.js';
 import type {
   RecommendationObservedClub,
@@ -34,6 +35,7 @@ import {
   textList,
   TRANSFER_ANALYSIS_LIMITS,
   unique,
+  withPresent,
 } from '../transfer-analysis.validation-primitives.js';
 import {
   AVAILABILITY_STATUSES,
@@ -61,17 +63,21 @@ import {
   citeBySource,
   citeReputations,
   citeRivalries,
-  citeTransfers,
   feeFinding,
+  MAX_CITED_RECORDS,
   policyFlags,
   policyStatus,
-  recentTransferFinding,
   reputationFinding,
   rivalryFinding,
   sportingStatus,
   type Finding,
+  unidentifiedTransferGap,
   type OverridingGap,
 } from './transfer-feasibility.rules.js';
+import {
+  CURRENT_TRANSFER_RULES,
+  LEGACY_TRANSFER_RULES,
+} from './transfer-rules.versions.js';
 import {
   THRESHOLD_FIELDS,
   thresholdIssues,
@@ -356,11 +362,12 @@ function feasibilitySignals(
     key: 'rivalry' | 'recentTransfer' | 'availability' | 'reputation',
     statuses: readonly Status[],
     item: Reader<Cited<Evidence>>,
+    optional: readonly string[] = [],
   ) => {
     const signal = exactObject(
       record[key],
       `${field}.${key}`,
-      SIGNAL_FIELDS,
+      withPresent(record[key], SIGNAL_FIELDS, optional),
       issues,
     );
 
@@ -373,11 +380,21 @@ function feasibilitySignals(
     RIVALRY_STATUSES,
     cited(RIVALRY_FIELDS, rivalry),
   );
-  const recentTransfer = read(
+  const transferSignal = read(
     'recentTransfer',
     RECENT_TRANSFER_STATUSES,
     cited(COMPLETED_TRANSFER_FIELDS, completedTransfer),
+    // Absent before ranking policy 1.2.0; checkFeasibility knows the version.
+    ['withheldTransfers'],
   );
+  const recentTransfer =
+    transferSignal &&
+    withWithheld(
+      transferSignal,
+      record.recentTransfer as Record<string, unknown>,
+      `${field}.recentTransfer`,
+      issues,
+    );
   const availability = read(
     'availability',
     AVAILABILITY_STATUSES,
@@ -404,6 +421,69 @@ function feasibilitySignals(
       }
     : null;
 }
+
+/** The signal with the withheld transfers of the stored one, if it has any. */
+function withWithheld(
+  signal: FeasibilitySignals['recentTransfer'],
+  { withheldTransfers: value }: Record<string, unknown>,
+  field: string,
+  issues: string[],
+): FeasibilitySignals['recentTransfer'] | null {
+  if (value === undefined) {
+    return signal;
+  }
+
+  const withheldTransfers = list(
+    value,
+    `${field}.withheldTransfers`,
+    0,
+    MAX_CITED_RECORDS,
+    issues,
+    withheldTransfer,
+  );
+
+  return withheldTransfers && { ...signal, withheldTransfers };
+}
+
+const withheldTransfer: Reader<WithheldTransfer> = (value, field, issues) => {
+  const record = exactObject(
+    value,
+    field,
+    [
+      'recordId',
+      'source',
+      'playerId',
+      'fromClubId',
+      'toClubId',
+      'completedDate',
+    ] as const,
+    issues,
+  );
+
+  if (!record) {
+    return null;
+  }
+
+  const count = issues.length;
+  const orNull = (
+    key: 'fromClubId' | 'toClubId' | 'completedDate',
+    read: Reader<string>,
+  ) =>
+    record[key] === null ? null : read(record[key], `${field}.${key}`, issues);
+  const recordId = text(record.recordId, `${field}.recordId`, issues);
+  const source = text(record.source, `${field}.source`, issues);
+  const playerId = requiredId(record.playerId, `${field}.playerId`, issues);
+  const fromClubId = orNull('fromClubId', requiredId);
+  const toClubId = orNull('toClubId', requiredId);
+  const completedDate = orNull('completedDate', isoDate);
+
+  return issues.length === count &&
+    recordId !== null &&
+    source !== null &&
+    playerId !== null
+    ? { recordId, source, playerId, fromClubId, toClubId, completedDate }
+    : null;
+};
 
 function signalParts<Status extends string, Evidence>(
   record: Record<(typeof SIGNAL_FIELDS)[number], unknown>,
@@ -517,6 +597,8 @@ export interface FeasibilitySubject {
   competitiveContext: RecommendationCompetitiveContext | undefined;
   /** Whether the recommendation was ranked by the ranking policy. */
   ranked: boolean;
+  /** Whether it was made before ranking policy 1.2.0; see the rules. */
+  legacyTransferRules: boolean;
 }
 
 /** Every finding must be the one the rules give for the quoted evidence. */
@@ -529,6 +611,9 @@ export function checkFeasibility(
   const { assessedOn, thresholds, policy, fee, signals } = assessment;
   const { rivalry, recentTransfer, availability, reputation } = signals;
   const { targetClubId, observedClub } = subject;
+  const transferRules = subject.legacyTransferRules
+    ? LEGACY_TRANSFER_RULES
+    : CURRENT_TRANSFER_RULES;
   const expect = (actual: unknown, expected: unknown, path: string) => {
     if (!isDeepStrictEqual(actual, expected)) {
       issues.push(
@@ -606,18 +691,34 @@ export function checkFeasibility(
     rivalryFinding(rivalry.evidence, clubGap(rivalry)),
     'signals.rivalry',
   );
+  // Taken at their word: they are held, but no evidence is quoted for them.
+  if (
+    subject.legacyTransferRules ===
+    (recentTransfer.withheldTransfers !== undefined)
+  ) {
+    issues.push(
+      `${field}.signals.recentTransfer must ${subject.legacyTransferRules ? 'not ' : ''}have withheldTransfers under its ranking policy`,
+    );
+  }
+
   expectUses(
     recentTransfer.evidence,
-    citeTransfers(recentTransfer.evidence, assessedOn),
+    transferRules.cite(recentTransfer.evidence, assessedOn),
     'signals.recentTransfer',
   );
   expectFinding(
     recentTransfer,
-    recentTransferFinding(
+    transferRules.finding(
       recentTransfer.evidence,
       assessedOn,
       thresholds.recentTransferWindowDays,
-      failedLookup(recentTransfer),
+      failedLookup(recentTransfer) ??
+        (subject.legacyTransferRules
+          ? null
+          : unidentifiedTransferGap(
+              recentTransfer.evidence,
+              recentTransfer.withheldTransfers ?? [],
+            )),
     ),
     'signals.recentTransfer',
   );
@@ -662,7 +763,7 @@ export function checkFeasibility(
   const flags = policyFlags(
     subject.policy,
     observedClub,
-    recentTransfer.evidence,
+    transferRules.laterClubIds(observedClub, recentTransfer.evidence),
     feeExpected.status,
   );
 
@@ -697,6 +798,7 @@ function checkSubjects(
   const ofPlayer = [
     ...fee.evidence,
     ...signals.recentTransfer.evidence,
+    ...(signals.recentTransfer.withheldTransfers ?? []),
     ...signals.availability.evidence,
   ].every((item) => item.playerId === playerId);
   const clubIds = [targetClubId, observedClub.club?.clubId];

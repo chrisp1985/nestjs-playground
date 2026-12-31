@@ -65,6 +65,7 @@ export class ConfiguredRecruitmentEvidenceSource extends RecruitmentEvidenceSour
         ({ clubId }) => clubs.has(clubId),
       ),
       completedTransfers: this.records.completedTransfers.filter(ofPlayer),
+      withheldTransfers: this.records.withheldTransfers.filter(ofPlayer),
       availabilityReports: this.records.availabilityReports.filter(ofPlayer),
       datesOfBirth: this.records.datesOfBirth.filter(ofPlayer),
     };

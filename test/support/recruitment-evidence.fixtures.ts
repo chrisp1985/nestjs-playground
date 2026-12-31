@@ -12,6 +12,7 @@ import {
   type PlayerDateOfBirth,
   type RecruitmentEvidenceRecords,
   type TransferFeeEstimate,
+  WithheldTransfer,
 } from '../../src/football/transfer-analysis/recruitment-evidence/recruitment-evidence.types.js';
 
 /*
@@ -142,5 +143,20 @@ export function gathered(
     status: 'found',
     assessedOn: ASSESSED_ON,
     records: { ...noRecruitmentEvidence(), ...records },
+  };
+}
+
+/** To an unidentified club, unless overridden. */
+export function withheldTransfer(
+  overrides: Partial<WithheldTransfer> = {},
+): WithheldTransfer {
+  return {
+    recordId: 'withheld',
+    source: 'API-Football',
+    playerId: 'p_1',
+    fromClubId: null,
+    toClubId: null,
+    completedDate: '2026-07-10',
+    ...overrides,
   };
 }

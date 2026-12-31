@@ -13,6 +13,7 @@ import {
   METHODOLOGY,
   reputation,
   rivalry,
+  withheldTransfer,
 } from '../../../../test/support/recruitment-evidence.fixtures.js';
 import { CompetitiveContextAssessmentService } from '../competitive-context/competitive-context-assessment.service.js';
 import type { RecommendationObservedClub } from '../transfer-analysis.dto.js';
@@ -67,6 +68,7 @@ function assess(
     {
       policy: input.policy,
       ranked: true,
+      legacyTransferRules: false,
       targetClubId: input.targetClub.clubId,
       playerId: input.player.playerId,
       observedClub: input.observedClub,
@@ -151,6 +153,49 @@ describe('TransferFeasibilityService', () => {
       expect(
         assess({ policy: excluding('c_seller'), evidence }).policy.status,
       ).toBe('would_be_excluded');
+    });
+  });
+
+  describe('a transfer around the last observed appearance', () => {
+    const flagged = (...transfers: ReturnType<typeof completedTransfer>[]) =>
+      assess({
+        policy: excluding('c_new', 'c_middle'),
+        evidence: gathered({ completedTransfers: transfers }),
+      }).policy.flags.flatMap((flag) => flag.clubIds);
+    const sale = (overrides: Parameters<typeof completedTransfer>[0]) =>
+      completedTransfer({
+        fromClubId: 'c_seller',
+        toClubId: 'c_new',
+        asOfDate: '2026-11-30',
+        ...overrides,
+      });
+
+    it.each([
+      ['the day before', '2026-11-19', []],
+      ['the same day', '2026-11-20', ['c_new']],
+      ['the day after', '2026-11-21', ['c_new']],
+    ])('counts one of %s accordingly', (_label, completedDate, clubIds) => {
+      expect(flagged(sale({ completedDate }))).toEqual(clubIds);
+    });
+
+    it('considers only the end of a chain, but every club of an open one', () => {
+      const completedDate = '2026-11-25';
+      const last = sale({
+        recordId: 'last',
+        completedDate,
+        fromClubId: 'c_middle',
+      });
+      const first = sale({
+        recordId: 'first',
+        completedDate,
+        toClubId: 'c_middle',
+      });
+
+      expect(flagged(first, last)).toEqual(['c_new']);
+      expect(flagged({ ...first, fromClubId: null }, last)).toEqual([
+        'c_middle',
+        'c_new',
+      ]);
     });
   });
 
@@ -381,6 +426,238 @@ describe('TransferFeasibilityService', () => {
           completedTransfer({ recordId: 'transfer-2', toClubId: 'c_other' }),
         ).status,
       ).toBe('conflicting');
+    });
+
+    it('takes a loan return for no signing', () => {
+      const signal = signalOf(completedTransfer({ type: 'loan_return' }));
+
+      expect(signal).toMatchObject({ status: 'loan_return', reason: null });
+      expect(signal.statement).toContain('return from loan to Seller FC');
+      expect(signal.statement).not.toContain('reluctant');
+    });
+
+    it.each([
+      ['2025-12-01', 'recent_transfer', 'used'],
+      ['2025-11-30', 'loan_return', 'used'],
+    ])(
+      'after a loan return, judges the signing on %s before it as %s',
+      (completedDate, status, use) => {
+        const signal = signalOf(
+          completedTransfer({ recordId: 'signing', completedDate }),
+          completedTransfer({
+            recordId: 'out',
+            completedDate: '2026-01-10',
+            fromClubId: 'c_seller',
+            toClubId: 'c_borrower',
+            type: 'loan',
+          }),
+          completedTransfer({ recordId: 'return', type: 'loan_return' }),
+        );
+
+        expect(signal.status).toBe(status);
+        expect(
+          Object.fromEntries(
+            signal.evidence.map((item) => [item.recordId, item.use]),
+          ),
+        ).toEqual({ signing: use, out: 'superseded', return: 'used' });
+        expect(signal.statement.includes(`on ${completedDate}`)).toBe(
+          status === 'recent_transfer',
+        );
+      },
+    );
+
+    it('leaves open whether it was a loan return when records disagree', () => {
+      const signal = signalOf(
+        completedTransfer({ type: 'loan_return' }),
+        completedTransfer({
+          recordId: 'transfer-2',
+          source: 'Another Source',
+          type: 'permanent',
+        }),
+      );
+
+      expect(signal.status).toBe('conflicting');
+      expect(signal.statement).toContain('disagree on whether');
+    });
+
+    const returned = completedTransfer({
+      recordId: 'return',
+      fromClubId: 'c_borrower',
+      toClubId: 'c_parent',
+      type: 'loan_return',
+    });
+    const sold = completedTransfer({
+      recordId: 'sale',
+      fromClubId: 'c_parent',
+      toClubId: 'c_seller',
+    });
+
+    it('follows a loan return and a sale of one day to the buyer', () => {
+      const signal = signalOf(sold, returned);
+
+      expect(signal).toMatchObject({
+        status: 'recent_transfer',
+        evidence: [{ use: 'used' }, { use: 'used' }],
+      });
+      expect(signal.statement).toContain('permanent transfer to Seller FC');
+    });
+
+    it('relies on no order that one source does not establish', () => {
+      const signal = signalOf({ ...returned, fromClubId: null }, sold);
+
+      expect(signal.status).toBe('conflicting');
+      expect(signal.statement).toContain('do not establish their order');
+    });
+
+    it('is old after the window, whatever the destination', () => {
+      const signal = signalOf(
+        ...[returned, { ...sold, fromClubId: 'c_elsewhere' }].map((item) => ({
+          ...item,
+          completedDate: '2021-07-01',
+        })),
+      );
+
+      expect(signal.status).toBe('older_transfer');
+      expect(signal.statement).toContain('no destination is relied on');
+    });
+
+    it.each([
+      ['2026-07-09', 'recent_transfer'],
+      ['2026-07-10', 'conflicting'],
+      ['2026-07-11', 'conflicting'],
+    ])(
+      'with a transfer to an unidentified club on %s, is %s',
+      (completedDate, status) => {
+        const { signals, limitations } = assess({
+          evidence: gathered({
+            completedTransfers: [completedTransfer()],
+            withheldTransfers: [
+              withheldTransfer({ completedDate }),
+              withheldTransfer({
+                recordId: 'other',
+                playerId: 'p_2',
+                completedDate: '2026-11-01',
+              }),
+              // Neither says where the player is.
+              withheldTransfer({ recordId: 'undated', completedDate: null }),
+              withheldTransfer({
+                recordId: 'known',
+                toClubId: 'c_1',
+                completedDate: '2026-07-20',
+              }),
+            ],
+          }),
+        });
+
+        expect(signals.recentTransfer.status).toBe(status);
+        expect(limitations.join(' ')).not.toContain('left out');
+
+        if (status === 'conflicting') {
+          expect(signals.recentTransfer).toMatchObject({
+            reason: 'later_transfer_unidentified',
+            statement: expect.stringContaining(
+              `held, on ${completedDate}, but the club`,
+            ),
+            evidence: [{ recordId: 'transfer-1', use: 'used' }],
+          });
+        }
+      },
+    );
+
+    it.each([
+      ['an old one', [completedTransfer({ completedDate: '2021-07-01' })]],
+      ['none', []],
+    ])(
+      'after %s, is unknown with a later unidentified transfer, and gives its date',
+      (_label, completedTransfers) => {
+        const { recentTransfer } = assess({
+          evidence: gathered({
+            completedTransfers,
+            withheldTransfers: [
+              withheldTransfer({ completedDate: '2026-07-10' }),
+            ],
+          }),
+        }).signals;
+
+        expect(recentTransfer).toMatchObject({
+          status: 'unknown',
+          reason: 'later_transfer_unidentified',
+          statement: expect.stringContaining('dated 2026-07-10'),
+        });
+        expect(recentTransfer.evidence).toHaveLength(completedTransfers.length);
+      },
+    );
+
+    it('keeps a possible exclusion beside an unidentified transfer', () => {
+      const { policy } = assess({
+        policy: excluding('c_new'),
+        evidence: gathered({
+          completedTransfers: [
+            completedTransfer({
+              fromClubId: 'c_seller',
+              toClubId: 'c_new',
+              completedDate: '2026-11-25',
+              asOfDate: '2026-11-26',
+            }),
+          ],
+          withheldTransfers: [
+            withheldTransfer({ completedDate: '2026-11-25' }),
+          ],
+        }),
+      });
+
+      expect(policy.flags).toMatchObject([
+        { code: 'possible_excluded_selling_club', clubIds: ['c_new'] },
+      ]);
+    });
+
+    it('quotes both records of one loan return that are dated differently', () => {
+      const signal = signalOf(
+        completedTransfer({ recordId: 'a', type: 'loan_return' }),
+        completedTransfer({
+          recordId: 'b',
+          source: 'Another Source',
+          type: 'not_stated',
+          completedDate: '2026-07-11',
+        }),
+      );
+
+      expect(signal).toMatchObject({
+        status: 'loan_return',
+        evidence: [{ use: 'used' }, { use: 'used' }],
+      });
+      expect(signal.statement).toContain('return from loan to Seller FC');
+    });
+
+    it('says that a loan before a loan return is no signing', () => {
+      const signal = signalOf(
+        completedTransfer({
+          recordId: 'loan',
+          type: 'loan',
+          completedDate: '2026-02-01',
+        }),
+        completedTransfer({ recordId: 'return', type: 'loan_return' }),
+      );
+
+      expect(signal.status).toBe('loan_return');
+      expect(signal.statement).toContain('other than on loan');
+    });
+
+    it('keeps the latest transfer, however old its record', () => {
+      const newerRecords = Array.from({ length: MAX_CITED_RECORDS }, (_, i) =>
+        completedTransfer({
+          recordId: `old-${i}`,
+          completedDate: `20${10 + i}-07-01`,
+          asOfDate: '2026-11-30',
+        }),
+      );
+      const signal = signalOf(
+        ...newerRecords,
+        completedTransfer({ asOfDate: '2026-07-11' }),
+      );
+
+      expect(signal.status).toBe('recent_transfer');
+      expect(signal.evidence).toHaveLength(MAX_CITED_RECORDS);
     });
 
     it('infers no signing date from observed matches', () => {

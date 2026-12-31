@@ -146,6 +146,8 @@ export function parseRecruitmentEvidenceFile(
         ),
     ),
     completedTransfers: records('completedTransfers', completedTransfer),
+    // A file names its clubs by the application's ids, so none is unknown.
+    withheldTransfers: [],
     availabilityReports: records('availabilityReports', availabilityReport),
     datesOfBirth: Object.hasOwn(file, 'datesOfBirth')
       ? records('datesOfBirth', playerDateOfBirth)

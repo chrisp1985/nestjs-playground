@@ -21,10 +21,12 @@ import {
   list,
   text,
   unique,
+  withPresent,
 } from '../transfer-analysis.validation-primitives.js';
 import {
   assessRanking,
   compareRankingKeys,
+  ownPlayerRestriction,
   rankingPolicyFeatures,
   restrictionOf,
   type RankingKey,
@@ -335,6 +337,12 @@ const POOL_COUNT_FIELDS = [
   'ranked',
 ] as const;
 
+/** Absent before ranking policy 1.2.0; checkSelection knows the version. */
+const OWN_PLAYER_COUNT_FIELDS = [
+  'excludedAlreadyAtClub',
+  'excludedOnLoanFromClub',
+] as const;
+
 function poolCounts(
   value: unknown,
   field: string,
@@ -343,7 +351,11 @@ function poolCounts(
   const record = exactObject(
     value,
     field,
-    [...POOL_COUNT_FIELDS, 'tiers'] as const,
+    withPresent(
+      value,
+      [...POOL_COUNT_FIELDS, 'tiers'] as const,
+      OWN_PLAYER_COUNT_FIELDS,
+    ),
     issues,
   );
 
@@ -352,6 +364,12 @@ function poolCounts(
   }
 
   const counts = countsOf(record, field, POOL_COUNT_FIELDS, issues);
+  const ownCounts = countsOf(
+    record,
+    field,
+    OWN_PLAYER_COUNT_FIELDS.filter((key) => record[key] !== undefined),
+    issues,
+  );
   const tierRecord = exactObject(
     record.tiers,
     `${field}.tiers`,
@@ -361,7 +379,7 @@ function poolCounts(
   const tiers =
     tierRecord && countsOf(tierRecord, `${field}.tiers`, RANKING_TIERS, issues);
 
-  if (!counts || !tiers) {
+  if (!counts || !ownCounts || !tiers) {
     return null;
   }
 
@@ -378,12 +396,21 @@ function poolCounts(
   );
   adds(
     counts.scored,
-    [counts.excludedSellingClub, counts.excludedAboveFeeCap, counts.ranked],
+    [
+      ...Object.values(ownCounts),
+      counts.excludedSellingClub,
+      counts.excludedAboveFeeCap,
+      counts.ranked,
+    ],
     'scored',
   );
   adds(counts.ranked, Object.values(tiers), 'ranked');
 
-  return { ...counts, tiers };
+  return {
+    ...counts,
+    ...ownCounts,
+    tiers,
+  };
 }
 
 function narrativeProvenance(
@@ -454,6 +481,16 @@ export function checkSelection(
       issues.push(`${path} must be ${JSON.stringify(expected)}`);
     }
   };
+
+  const policy = rankingPolicyFeatures(rankingPolicy.id, rankingPolicy.version);
+
+  for (const key of OWN_PLAYER_COUNT_FIELDS) {
+    if (policy && policy.transferSequence !== (pool[key] !== undefined)) {
+      issues.push(
+        `recruitment.pool must ${policy.transferSequence ? '' : 'not '}have ${key} under ranking policy ${rankingPolicy.version}`,
+      );
+    }
+  }
 
   if (squadNeeds) {
     expect(
@@ -527,6 +564,16 @@ export function checkSelection(
         pool.excludedSellingClub + pool.excludedAboveFeeCap > 0,
         'shortfall.causes having policy_exclusion',
       );
+      expect(
+        shortfall.causes.some((cause) => cause.code === 'already_at_club'),
+        (pool.excludedAlreadyAtClub ?? 0) > 0,
+        'shortfall.causes having already_at_club',
+      );
+      expect(
+        shortfall.causes.some((cause) => cause.code === 'on_loan_from_club'),
+        (pool.excludedOnLoanFromClub ?? 0) > 0,
+        'shortfall.causes having on_loan_from_club',
+      );
     }
   }
 
@@ -579,6 +626,21 @@ export function checkSelection(
 
     if (restrictionOf(feasibility, recruitment.budgetEnforcement)) {
       issues.push(`${field} is excluded by the requested policy`);
+    }
+
+    const own =
+      features.transferSequence && criteria
+        ? ownPlayerRestriction(
+            criteria.clubId,
+            item.mostRecentObservedClub,
+            feasibility,
+          )
+        : null;
+
+    if (own) {
+      issues.push(
+        `${field} is documented as ${own === 'already_at_recruiting_club' ? 'already at' : 'signed and lent out by'} the recruiting club`,
+      );
     }
   });
 

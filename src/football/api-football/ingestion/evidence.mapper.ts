@@ -58,8 +58,9 @@ export function isPlausibleDateOfBirth(
 
 /**
  * Only "Loan" says what kind of move it was. A fee or "Free" says what it
- * cost, "N/A" says nothing, and the end of a loan is neither of our types, so
- * these stay not stated. The provider's own text is stored beside it.
+ * cost and "N/A" says nothing, so these stay not stated. So does the end of a
+ * loan, which the stored types do not have: the provider's own text is stored
+ * beside it, and tells a loan return when the evidence is read.
  */
 export function transferType(providerType: string | null) {
   return (

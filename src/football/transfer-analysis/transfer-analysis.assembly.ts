@@ -115,6 +115,8 @@ export function assembleReport(input: ReportInput): UnexplainedReport {
         observedInOwnSquad: evaluation.observedInOwnSquad,
         unscorable: evaluation.unscorable,
         scored: evaluation.scored.length,
+        excludedAlreadyAtClub: selection.excluded.already_at_recruiting_club,
+        excludedOnLoanFromClub: selection.excluded.on_loan_from_recruiting_club,
         excludedSellingClub: selection.excluded.excluded_selling_club,
         excludedAboveFeeCap: selection.excluded.above_fee_cap,
         ranked: selection.ranked.length,
@@ -141,6 +143,19 @@ export function narrativeSubject(report: UnexplainedReport): NarrativeSubject {
   };
 }
 
+/** Said by the application, as nothing makes the LLM say it. */
+function withLoanCaveat(
+  summary: string,
+  { recruitment: { pool } }: UnexplainedReport,
+): string {
+  const caveat =
+    ' Players left out as lent out by the club are inferred to be on loan still: no loan end date is held to confirm it.';
+
+  return (pool.excludedOnLoanFromClub ?? 0) > 0
+    ? `${summary.slice(0, TRANSFER_ANALYSIS_LIMITS.maxTextLength - caveat.length)}${caveat}`
+    : summary;
+}
+
 /** Adds the texts, and nothing else: whoever wrote them, the list is final. */
 export function explainReport(
   report: UnexplainedReport,
@@ -154,8 +169,9 @@ export function explainReport(
     outcome: report.outcome,
     criteria: report.criteria,
     executiveSummary:
-      written?.executiveSummary ??
-      bounded(applicationSummary(narrativeSubject(report))),
+      written === null
+        ? bounded(applicationSummary(narrativeSubject(report)))
+        : withLoanCaveat(written.executiveSummary, report),
     tacticalAssessment: report.tacticalAssessment,
     squadNeeds: report.squadNeeds,
     recommendations: report.recommendations.map((item, index) => ({
@@ -442,6 +458,8 @@ function shortfallCauses({
     (role) => role.status === 'unsupported',
   );
   const considered = pool.candidates.length - evaluation.observedInOwnSquad;
+  const joined = excluded.already_at_recruiting_club;
+  const lent = excluded.on_loan_from_recruiting_club;
   const byClub = excluded.excluded_selling_club;
   const byFee = excluded.above_fee_cap;
   const causes: (ShortfallCause | false)[] = [
@@ -457,6 +475,14 @@ function shortfallCauses({
     evaluation.unscorable > 0 && {
       code: 'insufficient_football_evidence',
       statement: `${evaluation.unscorable} of the players considered lack the match evidence that a suitability score needs.`,
+    },
+    joined > 0 && {
+      code: 'already_at_club',
+      statement: `${joined} of the players with enough football evidence ${joined === 1 ? 'is' : 'are'} documented as having already moved to the recruiting club, without a later observed appearance elsewhere in the requested season.`,
+    },
+    lent > 0 && {
+      code: 'on_loan_from_club',
+      statement: `${lent} of the players with enough football evidence ${lent === 1 ? 'is' : 'are'} documented as signed by the recruiting club and lent out this season. No end date is held for a loan, so whether ${lent === 1 ? 'it is' : 'they are'} still running is not confirmed.`,
     },
     byClub + byFee > 0 && {
       code: 'policy_exclusion',
@@ -483,7 +509,7 @@ function shortfallCauses({
     .map((cause) => ({ ...cause, statement: bounded(cause.statement) }));
 }
 
-/** Gaps in the football evidence only: a policy exclusion is none. */
+/** Gaps in the football evidence only: an exclusion is none. */
 function missingEvidence(
   reported: readonly string[],
   causes: readonly ShortfallCause[],

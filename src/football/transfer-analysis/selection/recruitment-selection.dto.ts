@@ -104,7 +104,9 @@ export interface RecruitmentRoleCoverage {
  * roles:
  *
  *   distinctPlayers = observedInOwnSquad + unscorable + scored
- *   scored          = excludedSellingClub + excludedAboveFeeCap + ranked
+ *   scored          = excludedAlreadyAtClub + excludedOnLoanFromClub
+ *                     + excludedSellingClub
+ *                     + excludedAboveFeeCap + ranked
  *   ranked          = the sum of the tiers
  */
 export interface RecruitmentPoolCounts {
@@ -114,6 +116,17 @@ export interface RecruitmentPoolCounts {
   /** Without the evidence a suitability score needs, in any role. */
   unscorable: number;
   scored: number;
+  /**
+   * Documented as transferred to the recruiting club, without a later observed
+   * appearance elsewhere in the requested season. Absent before ranking policy 1.2.0.
+   */
+  excludedAlreadyAtClub?: number;
+  /**
+   * Documented as signed by the recruiting club and lent out this season. No
+   * end date is held for a loan, so that it is still running is inferred.
+   * Absent before ranking policy 1.2.0.
+   */
+  excludedOnLoanFromClub?: number;
   excludedSellingClub: number;
   /** Strict enforcement only. */
   excludedAboveFeeCap: number;
@@ -166,6 +179,9 @@ export interface RecruitmentSelectionSummary {
  * - unsupported_position: needs in positions that cannot be scored.
  * - few_candidates_found: the searches found fewer players than requested.
  * - insufficient_football_evidence: pooled players could not be scored.
+ * - already_at_club: scored players had already joined the recruiting club.
+ * - on_loan_from_club: scored players were signed by the recruiting club
+ *   and lent out this season.
  * - policy_exclusion: scored players were excluded by the requested policy.
  * - pool_truncated: eligible players beyond the pool limit were not assessed.
  */
@@ -175,6 +191,8 @@ export const SHORTFALL_CAUSE_CODES = [
   'unsupported_position',
   'few_candidates_found',
   'insufficient_football_evidence',
+  'already_at_club',
+  'on_loan_from_club',
   'policy_exclusion',
   'pool_truncated',
 ] as const;

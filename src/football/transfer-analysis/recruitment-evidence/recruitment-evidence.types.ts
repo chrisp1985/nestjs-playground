@@ -64,9 +64,16 @@ export interface ClubReputationAssessment extends EvidenceProvenance {
   methodology: ReputationMethodology;
 }
 
+/**
+ * - loan: to the borrowing club.
+ * - loan_return: back to the club that lent the player, as the source states.
+ *   Never worked out from an earlier loan.
+ * - not_stated: the source does not say. Such a move may be a loan return.
+ */
 export const COMPLETED_TRANSFER_TYPES = [
   'permanent',
   'loan',
+  'loan_return',
   'not_stated',
 ] as const;
 
@@ -81,6 +88,23 @@ export interface CompletedTransfer extends EvidenceProvenance {
   /** UTC date, YYYY-MM-DD; not after asOfDate. */
   completedDate: string;
   type: CompletedTransferType;
+}
+
+/**
+ * A transfer that is held but not given as evidence: its own destination could
+ * not be identified, or that of the player's latest transfer, or it has no
+ * usable date. Others may then not be the latest, nor say who owns the player.
+ */
+export interface WithheldTransfer {
+  recordId: string;
+  source: string;
+  playerId: string;
+  /** Null when not stated or not identified. */
+  fromClubId: string | null;
+  /** Null when not identified. */
+  toClubId: string | null;
+  /** Null without a usable date. */
+  completedDate: string | null;
 }
 
 export const REPORTED_AVAILABILITIES = [
@@ -113,6 +137,7 @@ export interface RecruitmentEvidenceRecords {
   rivalries: ClubRivalry[];
   reputationAssessments: ClubReputationAssessment[];
   completedTransfers: CompletedTransfer[];
+  withheldTransfers: WithheldTransfer[];
   availabilityReports: AvailabilityReport[];
   datesOfBirth: PlayerDateOfBirth[];
 }
@@ -123,6 +148,7 @@ export function noRecruitmentEvidence(): RecruitmentEvidenceRecords {
     rivalries: [],
     reputationAssessments: [],
     completedTransfers: [],
+    withheldTransfers: [],
     availabilityReports: [],
     datesOfBirth: [],
   };

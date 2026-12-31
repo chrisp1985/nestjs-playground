@@ -4,6 +4,7 @@ import type {
   ClubRivalry,
   CompletedTransfer,
   TransferFeeEstimate,
+  WithheldTransfer,
 } from '../recruitment-evidence/recruitment-evidence.types.js';
 import type { TransferFeasibilityThresholds } from './transfer-feasibility.thresholds.js';
 
@@ -54,6 +55,9 @@ export type Cited<T> = T & { use: EvidenceUse };
  *   none that may be compared.
  * - ambiguous_club: the player's most recent observed club is ambiguous.
  * - no_fee_cap_requested: the request sets no maximum fee to compare with.
+ * - later_transfer_unidentified: a transfer as late as any documented one is
+ *   held, but not the club it goes to, so the documented ones do not say
+ *   where the player is. They are still quoted.
  * - lookup_failed: the evidence could not be read; a technical failure.
  */
 export const FEASIBILITY_GAPS = [
@@ -62,6 +66,7 @@ export const FEASIBILITY_GAPS = [
   'different_methodologies',
   'ambiguous_club',
   'no_fee_cap_requested',
+  'later_transfer_unidentified',
   'lookup_failed',
 ] as const;
 
@@ -111,7 +116,10 @@ export interface FeeAssessment {
 /** One explained signal. None proves a transfer possible or impossible. */
 export interface FeasibilitySignal<Status extends string, Evidence> {
   status: Status;
-  /** Set exactly when unknown. */
+  /**
+   * Set exactly when unknown, and for conflicting transfers where it is
+   * later_transfer_unidentified.
+   */
   reason: FeasibilityGap | null;
   statement: string;
   evidence: Cited<Evidence>[];
@@ -120,13 +128,22 @@ export interface FeasibilitySignal<Status extends string, Evidence> {
 export const RIVALRY_STATUSES = ['documented', 'unknown'] as const;
 
 /**
- * - recent_transfer, older_transfer: the latest documented completed
- *   transfer is inside or outside the recent-transfer window. An older one
+ * - recent_transfer: a club signed the player inside the recent-transfer
+ *   window, and the latest documented transfer leaves them there.
+ * - loan_return: the latest documented transfer, inside the window, is a
+ *   return from loan, and no signing by that club inside it is documented. It
+ *   says where the player is, and is no adverse signal.
+ * - older_transfer: the latest documented transfer is outside the window. That
  *   does not show that there was none since.
- * - conflicting: sources give different destinations for the same date.
+ * - conflicting: the records of the latest date, inside the window, leave the
+ *   destination open, or disagree on whether it was a return from loan. Also
+ *   when a later transfer goes to an unidentified club.
+ *
+ * See transfer-sequence.ts for several transfers on one date.
  */
 export const RECENT_TRANSFER_STATUSES = [
   'recent_transfer',
+  'loan_return',
   'older_transfer',
   'conflicting',
   'unknown',
@@ -178,7 +195,14 @@ export interface SportingSignal {
 
 export interface FeasibilitySignals {
   rivalry: FeasibilitySignal<RivalryStatus, ClubRivalry>;
-  recentTransfer: FeasibilitySignal<RecentTransferStatus, CompletedTransfer>;
+  recentTransfer: FeasibilitySignal<RecentTransferStatus, CompletedTransfer> & {
+    /**
+     * Transfers of the player that are held but not relied on: the ten most
+     * recent, undated ones last. They can only put in doubt where the player is, or who owns them.
+     * Absent before ranking policy 1.2.0.
+     */
+    withheldTransfers?: WithheldTransfer[];
+  };
   availability: FeasibilitySignal<AvailabilityStatus, AvailabilityReport>;
   reputation: FeasibilitySignal<ReputationStatus, ClubReputationAssessment>;
   sporting: SportingSignal;

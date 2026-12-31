@@ -549,7 +549,7 @@ A pooled player is scored for every requested role they started in, and listed o
 
 ### Ranking policy
 
-`recruitment_priority_tiers` 1.1.0 (`recruitment-ranking.policy.ts`) orders players by tier first:
+`recruitment_priority_tiers` 1.2.0 (`recruitment-ranking.policy.ts`) first leaves out [the recruiting club's own players](#where-a-player-is-now), then orders the others by tier:
 
 | Tier                         | Who                                                                                                                                                                                         |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -561,7 +561,7 @@ Within a tier the order is ranking score, suitability score, evidence confidence
 
 The list is never padded. If it's short, `shortfall.causes` keeps policy exclusions apart from missing football evidence.
 
-Results stored under 1.0.0, which had no recruitment profiles, stay valid and are still checked against their own order.
+Results stored under 1.0.0 (no recruitment profiles) and 1.1.0 (the older transfer rules) stay valid and are still checked against their own rules.
 
 ### Club recruitment profiles
 
@@ -632,6 +632,22 @@ Almost all of it is aggregating every metric of every player in scope, in memory
 - **Excluded clubs always apply.** A player last observed at one is left out. IDs that aren't in the local data are rejected with a 400.
 - **`budgetEnforcement` is `advisory` by default**: nobody is left out over a fee, but an estimate above the maximum ranks them in the last tier. `strict` needs a maximum, and leaves out only players whose current estimates all agree and lie wholly above it. Unknown, overlapping, stale and conflicting estimates never exclude anyone.
 - Missing, stale and future-dated evidence is `unknown`: never zero, and never a "no".
+
+#### Where a player is now
+
+Completed transfers can say where a player is since their last observed match (`transfer-sequence.ts`):
+
+- **Already at the recruiting club: left out.** This applies when their latest documented transfer ends there, whether it's permanent, a loan or a return from loan. An appearance for another club on a **later day** contradicts it, and the player stays in. Only appearances in the requested season are checked, so when you analyse a past season, a later season's matches don't count. They're counted in `recruitment.pool.excludedAlreadyAtClub`, and a short list gets the cause `already_at_club`.
+- **Lent out by the recruiting club: left out.** This applies when their latest transfer is recorded as a loan from the recruiting club to another one, and all of this holds:
+  - The loan was made since the last 1 July. The evidence has no end date for a loan, so an older one may have ended or become a purchase. Even a current one is only inferred to be running, and the report says so.
+  - The player was last observed before the loan, or at the borrowing club alone. Only the most recent appearance is checked, and only in the requested season.
+  - The club is documented to have signed them. Looking past its loans, and returns from them or from a departure whose type isn't stated, their latest transfer brought them to the club and wasn't a loan. A move whose type isn't stated counts, as API-Football gives most signings a fee or "N/A" instead of a type.
+  - Nothing held puts that in doubt: no source ends in a loan to the club or a departure from it, no transfer lacks a usable date, and there are fewer than 10 transfers, so none was cut from the report. Transfers to clubs that couldn't be identified count here too.
+
+  Anything else keeps the player in, so some of the club's own players can still be recommended: academy players without a recorded signing, for example, or anyone lent earlier to an unmapped club. They're counted in `recruitment.pool.excludedOnLoanFromClub`, and a short list gets the cause `on_loan_from_club`.
+- **A transfer on the day of the last observed match counts as later than the match.** Transfers have a date but no time, and playing for the old club earlier that day is consistent with moving. This also holds for excluded selling clubs.
+- **A return from loan isn't a signing.** It shows where the player is, with the status `loan_return`, and doesn't change the tier. If the same club also signed the player within the window, that signing still counts as a recent transfer. A move whose type isn't stated counts as a signing, unless it could be the same return under another date: from another source, within 30 days, not from a club known to differ, and with no departure documented in between.
+- **Several transfers on one day** are followed only if one source's clubs give a single order: B to A and A to C ends at C. A missing origin, a gap, a fork, a club visited twice or sources that end at different clubs leave the destination open. That's `conflicting` within the window and `older_transfer` after it, and it never leaves anyone out.
 
 ### Recruitment evidence
 
@@ -753,11 +769,11 @@ Squads list players as "B. Saka", so compare the `evidence` of a suggestion (shi
 
 - Every record has exactly one outcome in the summary: `imported`, `updated`, `skipped` (unchanged or nothing usable), `ambiguous` (kept for review, not used as it stands) or `failed`. `issues` gives the reasons. The exit code is 1 if a player failed or the run stopped early.
 - **Evidence is stored under API-Football's IDs** and translated through approved mappings when it's read. Approving a club later makes its stored transfers usable without another request.
-- **Transfers need an approved destination club.** If a player's latest transfer goes to an unmapped club, none of their transfers are used, because an older one would pass for the latest and hide a recent signing.
-- **Only "Loan" sets a transfer type.** "Free", "N/A", a fee and the end of a loan are all `not_stated`. The original text is kept, but a fee is never read as a figure, let alone a valuation.
-- Transfers without a real date, or dated in the future, are stored but not used.
+- **Transfers need an approved destination club.** If a player's latest transfer goes to an unmapped club, none of their API-Football transfers are used, because an older one would pass for the latest and hide a recent signing. Transfers in the JSON file are still quoted. Unless one of those is later, they don't show where the player is now, so nobody is left out as already at the club or lent out by it. An earlier transfer to an unmapped club is left out by itself. Whatever is left out is listed in `recentTransfer.withheldTransfers`, and can still put in doubt [who owns the player](#where-a-player-is-now). The reason is `later_transfer_unidentified`, and the status is `conflicting` if the latest file transfer is recent, otherwise `unknown`.
+- **Only a loan and a return from loan have a type.** "Loan" is stored as `loan`. "Back from Loan" is stored as `not_stated` with its original text, and becomes `loan_return` when it's read, so transfers ingested earlier need no change. "Free", "N/A" and a fee are `not_stated`. The original text is kept, but a fee is never read as a figure, let alone a valuation.
+- Transfers without a real date, or dated in the future, are stored but not used as evidence. One without a date is listed in `withheldTransfers`, and puts in doubt who owns the player.
 - If API-Football changes a date of birth, both are kept and the newer one counts. A transfer it no longer lists is marked as withdrawn.
-- **Neither source outranks the other.** If the JSON file and API-Football give different dates of birth, the age is `unknown`. If they give different destinations for the latest transfer, it's `conflicting`. The report quotes both.
+- **Neither source outranks the other.** If the JSON file and API-Football give different dates of birth, the age is `unknown`. If they give different destinations for the latest date, it's `conflicting` within the recent-transfer window. The report quotes both.
 - Photo and badge URLs are in `football_provider_images`, apart from the evidence, and no API serves them yet. Check the image rights before you show them.
 
 ## Running the service

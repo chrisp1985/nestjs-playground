@@ -17,7 +17,10 @@ import {
 import {
   ApiFootballRecruitmentEvidenceSource,
   MAX_TRANSFERS_PER_PLAYER,
+  STORED_TRANSFERS_SQL,
   usableTransfers,
+  withheldTransfers,
+  withLoanReturns,
 } from './api-football-recruitment-evidence.source.js';
 import { CombinedRecruitmentEvidenceSource } from './combined-recruitment-evidence.source.js';
 import { ConfiguredRecruitmentEvidenceSource } from './configured-recruitment-evidence.source.js';
@@ -181,6 +184,103 @@ describe('ApiFootballRecruitmentEvidenceSource', () => {
     expect(
       usableTransfers([older, { ...latest, completedDate: '2019-01-01' }]),
     ).toEqual([older]);
+  });
+
+  it('gives none when a transfer of the latest date goes to an unmapped club', () => {
+    const mapped = {
+      playerId: 'p_1',
+      toClubId: 'c_1',
+      completedDate: '2026-07-01',
+    };
+
+    expect(usableTransfers([mapped, { ...mapped, toClubId: null }])).toEqual(
+      [],
+    );
+  });
+
+  it('says which transfers it withheld, and passes them on', async () => {
+    const row = (
+      recordId: string,
+      toClubId: string | null,
+      date: string | null,
+    ) => ({
+      ...completedTransfer({ recordId }),
+      completedDate: date,
+      toClubId,
+      providerType: null,
+    });
+    const rows = [
+      row('unmapped', null, '2026-08-31'),
+      row('mapped', 'c_1', '2026-08-31'),
+      row('older', null, '2020-01-01'),
+      row('undated', 'c_1', null),
+    ];
+    const withheld = rows.map(
+      ({
+        recordId,
+        source,
+        playerId,
+        fromClubId,
+        toClubId,
+        completedDate,
+      }) => ({
+        recordId,
+        source,
+        playerId,
+        fromClubId,
+        toClubId,
+        completedDate,
+      }),
+    );
+    const [, mapped, ...others] = rows;
+
+    // The latest is not mapped, so all are; without it, two still are.
+    expect(withheldTransfers(rows)).toEqual(withheld);
+    expect(withheldTransfers([mapped, ...others])).toEqual(withheld.slice(2));
+    expect(usableTransfers([mapped, ...others])).toEqual([mapped]);
+
+    const query = vi.fn(async (sql: string): Promise<any> =>
+      sql === STORED_TRANSFERS_SQL ? rows : [],
+    );
+
+    expect(
+      await new CombinedRecruitmentEvidenceSource([
+        configured({ completedTransfers: [completedTransfer()] }),
+        new ApiFootballRecruitmentEvidenceSource({ query }),
+      ]).findEvidence(QUERY),
+    ).toMatchObject({
+      completedTransfers: [{ recordId: 'transfer-1' }],
+      withheldTransfers: withheld,
+    });
+  });
+
+  it.each([
+    ['Back from Loan', 'not_stated', 'loan_return'],
+    [' back from loan ', 'not_stated', 'loan_return'],
+    ['N/A', 'not_stated', 'not_stated'],
+    ['€ 10M', 'not_stated', 'not_stated'],
+    [null, 'not_stated', 'not_stated'],
+    ['Loan', 'loan', 'loan'],
+  ] as const)('reads the type %j, stored as %s, as %s', (text, type, read) => {
+    expect(withLoanReturns({ type, providerType: text })).toEqual({
+      type: read,
+    });
+  });
+
+  it('serves a stored loan return as one, without the text of the provider', async () => {
+    const transfer = completedTransfer({ type: 'not_stated' });
+    const query = vi.fn(async (sql: string): Promise<any> =>
+      sql.includes('football_player_transfer_evidence')
+        ? [{ ...transfer, providerType: 'Back from Loan' }]
+        : [],
+    );
+    const source = new ApiFootballRecruitmentEvidenceSource({ query });
+
+    expect((await source.findEvidence(QUERY)).completedTransfers).toEqual([
+      { ...transfer, type: 'loan_return' },
+    ]);
+    // The query is not run here, and without the text no return is told.
+    expect(STORED_TRANSFERS_SQL).toContain('e.provider_type AS "providerType"');
   });
 
   it('gives the latest transfers when there are many', () => {

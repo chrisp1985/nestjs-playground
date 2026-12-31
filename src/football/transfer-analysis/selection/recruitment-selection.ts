@@ -35,6 +35,7 @@ import type { RecruitmentPool } from './recruitment-pool.service.js';
 import {
   assessRanking,
   compareRankingKeys,
+  ownPlayerRestriction,
   restrictionOf,
   type RankingAssessment,
   type Restriction,
@@ -231,18 +232,27 @@ export interface PlayerSelection {
 
 export function rankPlayers(
   players: readonly AssessedPlayer[],
+  recruitingClubId: string,
   enforcement: BudgetEnforcement | null,
 ): PlayerSelection {
-  const excluded = { excluded_selling_club: 0, above_fee_cap: 0 };
+  const excluded = {
+    already_at_recruiting_club: 0,
+    on_loan_from_recruiting_club: 0,
+    excluded_selling_club: 0,
+    above_fee_cap: 0,
+  };
   const ranked: RankedPlayer[] = [];
 
   for (const player of players) {
-    const restriction = restrictionOf(player.feasibility, enforcement);
+    const { feasibility, observedClub } = player;
+    const restriction =
+      ownPlayerRestriction(recruitingClubId, observedClub, feasibility) ??
+      restrictionOf(feasibility, enforcement);
 
     if (restriction) {
       excluded[restriction]++;
     } else {
-      ranked.push({ ...player, ranking: assessRanking(player.feasibility) });
+      ranked.push({ ...player, ranking: assessRanking(feasibility) });
     }
   }
 

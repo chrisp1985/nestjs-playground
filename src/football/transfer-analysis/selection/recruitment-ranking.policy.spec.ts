@@ -75,6 +75,15 @@ describe('assessRanking', () => {
     },
   );
 
+  it.each(['loan_return', 'older_transfer'])(
+    'leaves the tier alone for a transfer that is %s',
+    (status) => {
+      expect(
+        assessRanking(unknown({ signals: { recentTransfer: status } })),
+      ).toEqual(assessRanking(unknown()));
+    },
+  );
+
   it('lists adverse reasons before those for review and in favour', () => {
     expect(
       assessRanking(
@@ -136,11 +145,22 @@ describe('restrictionOf', () => {
 });
 
 describe('rankingPolicyFeatures', () => {
-  it('knows the current and the previous version, and no other', () => {
+  it('knows the current and the previous versions, and no other', () => {
     const { id, version } = RECRUITMENT_RANKING_POLICY;
 
-    expect(rankingPolicyFeatures(id, version)).toEqual({ preference: true });
-    expect(rankingPolicyFeatures(id, '1.0.0')).toEqual({ preference: false });
+    expect(version).toBe('1.2.0');
+    expect(rankingPolicyFeatures(id, version)).toEqual({
+      preference: true,
+      transferSequence: true,
+    });
+    expect(rankingPolicyFeatures(id, '1.1.0')).toEqual({
+      preference: true,
+      transferSequence: false,
+    });
+    expect(rankingPolicyFeatures(id, '1.0.0')).toEqual({
+      preference: false,
+      transferSequence: false,
+    });
     expect(rankingPolicyFeatures(id, '9.0.0')).toBeNull();
     expect(rankingPolicyFeatures('another', version)).toBeNull();
   });

@@ -1,13 +1,15 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { RecommendationCompetitiveContext } from '../competitive-context/competitive-context.dto.js';
 import type { RecruitmentEvidence } from '../recruitment-evidence/recruitment-evidence.service.js';
-import type {
-  AvailabilityReport,
-  ClubReputationAssessment,
-  ClubRivalry,
-  CompletedTransfer,
-  EvidenceProvenance,
-  TransferFeeEstimate,
+import {
+  COMPLETED_TRANSFER_TYPES,
+  type AvailabilityReport,
+  type ClubReputationAssessment,
+  type ClubRivalry,
+  type CompletedTransfer,
+  type EvidenceProvenance,
+  type TransferFeeEstimate,
+  type WithheldTransfer,
 } from '../recruitment-evidence/recruitment-evidence.types.js';
 import type {
   ObservedClubReference,
@@ -32,7 +34,12 @@ import {
   citeRivalries,
   citeTransfers,
   feeFinding,
+  citeWithheld,
+  latestUnidentifiedDate,
+  unidentifiedTransferGap,
   laterDocumentedClubIds,
+  latestDocumentedMove,
+  latestTransfers,
   MAX_CITED_RECORDS,
   mostRecentFirst,
   policyFlags,
@@ -49,6 +56,7 @@ import {
   TRANSFER_FEASIBILITY_THRESHOLDS,
   type TransferFeasibilityThresholds,
 } from './transfer-feasibility.thresholds.js';
+import type { LatestMove } from './transfer-sequence.js';
 
 export interface TransferFeasibilityInput {
   /** Absent when the request has none. */
@@ -89,6 +97,10 @@ export class TransferFeasibilityService {
     const { assessedOn } = evidence;
     const cited = citeEvidence(input, this.thresholds);
     const name = clubNames(input);
+    const laterClubIds = laterDocumentedClubIds(
+      observedClub,
+      cited.completedTransfers,
+    );
     const fee = feeAssessment(
       policy?.maxFeePerPlayerGbp ?? null,
       cited.feeEstimates,
@@ -99,7 +111,7 @@ export class TransferFeasibilityService {
       basis: 'application_rules',
       assessedOn,
       thresholds: { ...this.thresholds },
-      policy: policyAssessment(input, cited.completedTransfers, fee, name),
+      policy: policyAssessment(input, laterClubIds, fee, name),
       fee,
       signals: {
         rivalry: rivalrySignal(input, cited.rivalries),
@@ -108,6 +120,7 @@ export class TransferFeasibilityService {
           assessedOn,
           this.thresholds.recentTransferWindowDays,
           lookupGap(evidence),
+          cited.withheldTransfers,
           name,
         ),
         availability: availabilitySignal(
@@ -120,12 +133,7 @@ export class TransferFeasibilityService {
           this.thresholds.materialPointsPerGameDifference,
         ),
       },
-      limitations: limitations(
-        policy,
-        laterDocumentedClubIds(observedClub, cited.completedTransfers),
-        cited.truncated,
-        name,
-      ),
+      limitations: limitations(policy, laterClubIds, cited.truncated, name),
     };
   }
 }
@@ -147,6 +155,8 @@ function citeEvidence(
 
     return mostRecentFirst(items).slice(0, MAX_CITED_RECORDS);
   };
+  const transfers = records.completedTransfers.filter(ofPlayer);
+  const withheld = records.withheldTransfers.filter(ofPlayer);
   const reputationOf = (clubId: string | undefined) =>
     recent(
       records.reputationAssessments.filter((item) => item.clubId === clubId),
@@ -178,7 +188,10 @@ function citeEvidence(
       thresholds.reputationMaxAgeDays,
     ),
     completedTransfers: citeTransfers(
-      recent(records.completedTransfers.filter(ofPlayer)),
+      // By completion first: which transfer is the latest decides the finding.
+      mostRecentFirst(
+        latestTransfers(transfers, assessedOn, MAX_CITED_RECORDS),
+      ),
       assessedOn,
     ),
     availabilityReports: citeBySource(
@@ -186,7 +199,11 @@ function citeEvidence(
       assessedOn,
       thresholds.availabilityMaxAgeDays,
     ),
-    truncated,
+    withheldTransfers: citeWithheld(withheld),
+    truncated:
+      truncated ||
+      transfers.length > MAX_CITED_RECORDS ||
+      withheld.length > MAX_CITED_RECORDS,
   };
 }
 
@@ -260,30 +277,79 @@ function recentTransferSignal(
   evidence: Cited<CompletedTransfer>[],
   assessedOn: string,
   windowDays: number,
-  gap: OverridingGap | null,
+  failure: OverridingGap | null,
+  withheldTransfers: WithheldTransfer[],
   name: (clubId: string) => string,
 ): FeasibilitySignals['recentTransfer'] {
-  const finding = recentTransferFinding(evidence, assessedOn, windowDays, gap);
-  const [latest] = used(evidence);
-  const kind = { permanent: 'permanent transfer', loan: 'loan' };
-  const move =
-    latest &&
-    `The latest documented completed move is a ${latest.type === 'not_stated' ? 'transfer' : kind[latest.type]} to ${name(latest.toClubId)} on ${latest.completedDate}`;
+  const finding = recentTransferFinding(
+    evidence,
+    assessedOn,
+    windowDays,
+    failure ?? unidentifiedTransferGap(evidence, withheldTransfers),
+  );
+  const latest = latestDocumentedMove(evidence);
+  const move = latest && describeMove(latest, name);
+  const caveat =
+    'A club may be reluctant to part with a recent signing, but this does not show that the player is unavailable.';
 
   const statement = () => {
     switch (finding.status) {
       case 'recent_transfer':
-        return `${move}, within the last ${windowDays} days. A club may be reluctant to part with a recent signing, but this does not show that the player is unavailable.`;
+        return latest?.status === 'resolved' && latest.kind !== 'signing'
+          ? `${move}. An earlier transfer to that club, on ${latest.signings[0].completedDate}, is within the last ${windowDays} days. ${caveat}`
+          : `${move}, within the last ${windowDays} days. ${caveat}`;
+      case 'loan_return':
+        return `${move}. A return from loan is not a new signing, and none by that club within the last ${windowDays} days, other than on loan, is documented.`;
       case 'older_transfer':
-        return `${move}, more than ${windowDays} days ago. A later move that is not recorded cannot be ruled out.`;
+        return `${move}${latest?.status === 'resolved' ? ', ' : '. That was '}more than ${windowDays} days ago. A later move that is not recorded cannot be ruled out.`;
       case 'conflicting':
-        return `Sources give different destinations for the latest documented move, on ${latest.completedDate}, so none is relied on.`;
+        if (finding.reason === 'later_transfer_unidentified') {
+          return `${move}. Another transfer is held, on ${latestUnidentifiedDate(withheldTransfers)}, but the club it goes to could not be identified, so where the player is now is left open.`;
+        }
+
+        return latest?.status === 'resolved'
+          ? `${move}. The records disagree on whether it was a return from loan or a new signing, and none is preferred.`
+          : `${move}.`;
       case 'unknown':
-        return `Unknown: ${describeGap(finding.reason!, 'completed transfer')} When the player signed is not inferred from observed matches.`;
+        return `Unknown: ${describeGap(finding.reason!, 'completed transfer')} ${finding.reason === 'later_transfer_unidentified' ? `That transfer is dated ${latestUnidentifiedDate(withheldTransfers)}. ` : ''}When the player signed is not inferred from observed matches.`;
     }
   };
 
-  return { ...finding, statement: statement(), evidence };
+  return {
+    ...finding,
+    statement: statement(),
+    evidence,
+    withheldTransfers,
+  };
+}
+
+function describeMove(
+  move: LatestMove<CompletedTransfer>,
+  name: (clubId: string) => string,
+): string {
+  if (move.status === 'unresolved') {
+    return move.sourcesDisagree
+      ? `Sources give different destinations for the latest documented move, on ${move.completedDate}, so none is relied on`
+      : `Several moves are documented on the latest date, ${move.completedDate}, and the records do not establish their order, so no destination is relied on`;
+  }
+
+  const labels = {
+    permanent: 'permanent transfer',
+    loan: 'loan',
+    loan_return: 'return from loan',
+    not_stated: 'transfer',
+  };
+  const types = new Set(move.arrivals.map(({ type }) => type));
+  // The first type that is stated, unless the records disagree on it.
+  const [stated = 'not_stated', ...others] = COMPLETED_TRANSFER_TYPES.filter(
+    (type) => type !== 'not_stated' && types.has(type),
+  );
+  const label =
+    move.kind === 'loan_return'
+      ? labels.loan_return
+      : labels[others.length > 0 ? 'not_stated' : stated];
+
+  return `The latest documented completed move is a ${label} to ${name(move.toClubId)} on ${move.completedDate}`;
 }
 
 function availabilitySignal(
@@ -390,6 +456,8 @@ function describeGap(gap: FeasibilityGap, record: string): string {
       return "the player's most recent observed club is ambiguous, and none is chosen.";
     case 'no_fee_cap_requested':
       return 'no maximum fee per player was requested.';
+    case 'later_transfer_unidentified':
+      return `a ${record} is held that is as late as any other or later, but the club it goes to could not be identified, so none is relied on.`;
     case 'lookup_failed':
       return 'the recruitment evidence could not be read, which is a technical failure.';
   }
@@ -399,11 +467,11 @@ function describeGap(gap: FeasibilityGap, record: string): string {
 
 function policyAssessment(
   { policy, observedClub }: TransferFeasibilityInput,
-  transfers: Cited<CompletedTransfer>[],
+  laterClubIds: readonly string[],
   fee: FeeAssessment,
   name: (clubId: string) => string,
 ): PolicyAssessment {
-  const flags = policyFlags(policy, observedClub, transfers, fee.status);
+  const flags = policyFlags(policy, observedClub, laterClubIds, fee.status);
 
   return {
     status: policyStatus(policy, flags),

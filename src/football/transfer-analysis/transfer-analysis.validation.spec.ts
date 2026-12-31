@@ -639,6 +639,8 @@ describe('parseTransferAnalysisResult', () => {
         ],
       }),
     });
+    delete current.signals.recentTransfer.withheldTransfers;
+
     // As results of before the recruitment ranking were stored.
     const assessment = {
       ...current,
@@ -668,6 +670,26 @@ describe('parseTransferAnalysisResult', () => {
       expect(decodeTransferAnalysisResult(JSON.stringify(result))).toEqual(
         result,
       );
+    });
+
+    it('checks results of before the ranking by the transfer rules of then', () => {
+      const other = {
+        ...structuredClone(assessment.signals.recentTransfer.evidence[0]),
+        recordId: 'transfer-2',
+        fromClubId: 'c_seller',
+        toClubId: 'club-z',
+      };
+      // From c_seller on, which was a conflict and would now be a chain.
+      const result = assessed(['signals', 'recentTransfer'], {
+        ...structuredClone(assessment.signals.recentTransfer),
+        status: 'conflicting',
+        evidence: [
+          structuredClone(assessment.signals.recentTransfer.evidence[0]),
+          other,
+        ],
+      });
+
+      expect(parseTransferAnalysisResult(result)).toEqual(result);
     });
 
     it('accepts results stored before it or the policy existed', () => {
