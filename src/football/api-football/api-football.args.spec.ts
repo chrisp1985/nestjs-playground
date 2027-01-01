@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { apiFootballEnvValidationSchema } from '../../config/env.validation.js';
 import {
   ApiFootballArgsError,
+  parseDiagnosticArgs,
   parseIngestionArgs,
   parseMappingArgs,
 } from './api-football.args.js';
@@ -42,6 +43,49 @@ describe('parseIngestionArgs', () => {
     ['--unknown', '1'],
   ])('rejects %s %s', (...argv) => {
     expect(() => parseIngestionArgs(argv)).toThrow(ApiFootballArgsError);
+  });
+});
+
+describe('parseDiagnosticArgs', () => {
+  const club = ['--club', 't_1'];
+  const season = ['--season', '2025'];
+
+  it('takes one club and season, and 6 requests', () => {
+    expect(parseDiagnosticArgs([...club, ...season])).toEqual({
+      mode: 'listings',
+      clubId: 't_1',
+      season: 2025,
+      providerPlayerId: null,
+      maxRequests: 6,
+      dryRun: false,
+    });
+    expect(
+      parseDiagnosticArgs([...club, ...season, '--provider-player', '7']),
+    ).toMatchObject({ providerPlayerId: 7 });
+    expect(parseDiagnosticArgs(['--help'])).toBeNull();
+  });
+
+  it('holds a squad to one request', () => {
+    expect(parseDiagnosticArgs([...club, '--squad'])).toEqual({
+      mode: 'squad',
+      clubId: 't_1',
+      maxRequests: 1,
+      dryRun: false,
+    });
+  });
+
+  it.each([
+    [club],
+    [season],
+    [[...club, '--club', 't_2', ...season]],
+    [[...club, '--season', '25']],
+    [[...club, ...season, '--squad']],
+    [[...club, '--squad', '--max-requests', '2']],
+    [[...club, ...season, '--provider-player', 'x']],
+    [[...club, ...season, '--max-requests', '11']],
+    [[...club, ...season, '--max-requests', '0']],
+  ])('rejects %j', (argv) => {
+    expect(() => parseDiagnosticArgs(argv)).toThrow(ApiFootballArgsError);
   });
 });
 

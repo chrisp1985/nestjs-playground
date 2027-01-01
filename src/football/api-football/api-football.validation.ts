@@ -1,8 +1,11 @@
 import { ApiFootballValidationError } from './api-football.errors.js';
 import type {
+  ApiFootballPageSource,
+  ApiFootballPlayerObservations,
   ApiFootballPlayerProfile,
   ApiFootballSquadPlayer,
   ApiFootballTeam,
+  ApiFootballTeamPlayer,
   ApiFootballTransfer,
   ApiFootballTransferClub,
   ApiFootballTransferHistory,
@@ -21,6 +24,8 @@ export interface ApiFootballEnvelope {
   errors: Record<string, string>;
   /** From 1; 0 pages are reported as 1. */
   totalPages: number;
+  /** The page this is, when the provider says so. */
+  currentPage: number | null;
   response: unknown[];
 }
 
@@ -93,14 +98,14 @@ export function parseEnvelope(
 
   // With an error, the rest of the envelope is not relied on.
   if (Object.keys(errors).length > 0) {
-    return { errors, totalPages: 1, response: [] };
+    return { errors, totalPages: 1, currentPage: null, response: [] };
   }
 
   const paging =
     envelope.paging === undefined || envelope.paging === null
-      ? { total: 1 }
+      ? { total: 1, current: null }
       : read.object(envelope.paging, 'paging');
-  const total = paging.total;
+  const { total, current } = paging;
 
   if (!Number.isSafeInteger(total) || (total as number) < 0) {
     read.fail('paging.total', 'a non-negative integer');
@@ -109,6 +114,7 @@ export function parseEnvelope(
   return {
     errors,
     totalPages: Math.max(1, total as number),
+    currentPage: read.optionalId(current, 'paging.current'),
     response: read.array(envelope.response, 'response'),
   };
 }
@@ -181,6 +187,43 @@ export function parsePlayerProfiles(
   });
 }
 
+/** One page of the players of a team and season: an item for each entry. */
+export function parseTeamPlayers(
+  response: unknown[],
+  source: ApiFootballPageSource,
+): ApiFootballTeamPlayer[] {
+  const read = new Reader(source.endpoint);
+
+  return parsePlayerProfiles(response, source.endpoint).map(
+    (profile, index) => {
+      const field = `response[${index}].statistics`;
+      const { statistics } = read.object(response[index], `response[${index}]`);
+      const teamIds = (
+        statistics === null || statistics === undefined
+          ? []
+          : read.array(statistics, field)
+      ).flatMap((value, position) => {
+        const at = `${field}[${position}]`;
+        const { team } = read.object(value, at);
+
+        return team === null || team === undefined
+          ? []
+          : (read.optionalId(
+              read.object(team, `${at}.team`).id,
+              `${at}.team.id`,
+            ) ?? []);
+      });
+
+      return {
+        ...profile,
+        conflictingBirthDates: [],
+        statisticsTeamIds: [...new Set(teamIds)],
+        sources: [source],
+      };
+    },
+  );
+}
+
 /** The squad of one team; empty when the provider has none. */
 export function parseSquad(
   response: unknown[],
@@ -208,6 +251,18 @@ export function parseSquad(
           id: read.id(player.id, `${at}.id`),
           name: read.text(player.name, `${at}.name`),
           shirtNumber: read.optionalId(player.number, `${at}.number`),
+          age: read.optionalId(player.age, `${at}.age`),
+          photoUrl: read.imageUrl(player.photo),
+          birthDate:
+            player.birth === null || player.birth === undefined
+              ? null
+              : read.optionalText(
+                  read.object(player.birth, `${at}.birth`).date,
+                  `${at}.birth.date`,
+                ),
+          providedFields: Object.keys(player).filter(
+            (key) => player[key] !== null,
+          ),
         };
       });
   });
@@ -221,31 +276,70 @@ export function parseTransferHistory(
 ): ApiFootballTransferHistory {
   const read = new Reader(endpoint);
   const updates: Date[] = [];
-  const transfers = response.flatMap((entry, index) => {
-    const field = `response[${index}]`;
-    const history = read.object(entry, field);
-    const player = read.object(history.player, `${field}.player`);
+  const transfers = response.flatMap((value, index) => {
+    const entry = transferListEntry(value, index, read);
 
-    if (read.id(player.id, `${field}.player.id`) !== playerId) {
-      read.fail(`${field}.player.id`, 'the requested player');
+    if (entry.playerId !== playerId) {
+      read.fail(`response[${index}].player.id`, 'the requested player');
     }
 
-    const update = new Date(
-      read.optionalText(history.update, `${field}.update`) ?? Number.NaN,
-    );
-
-    if (!Number.isNaN(update.getTime())) {
-      updates.push(update);
+    if (entry.updatedAt !== null) {
+      updates.push(entry.updatedAt);
     }
 
-    return read
-      .array(history.transfers, `${field}.transfers`)
-      .map((value, position) =>
-        transfer(value, `${field}.transfers[${position}]`, read),
-      );
+    return entry.transfers;
   });
 
   return { updatedAt: updates.at(0) ?? null, transfers };
+}
+
+/** One page of the transfers of a team: an item for each entry. */
+export function parseTeamTransfers(
+  response: unknown[],
+  source: ApiFootballPageSource,
+): ApiFootballPlayerObservations[] {
+  const read = new Reader(source.endpoint);
+
+  return response.map((value, index) => {
+    const { playerId, player, updatedAt, transfers } = transferListEntry(
+      value,
+      index,
+      read,
+    );
+
+    return {
+      playerId,
+      playerName: read.optionalText(
+        player.name,
+        `response[${index}].player.name`,
+      ),
+      observations: transfers.map((item) => ({
+        transfer: item,
+        source: { ...source, providerUpdatedAt: updatedAt },
+      })),
+    };
+  });
+}
+
+function transferListEntry(value: unknown, index: number, read: Reader) {
+  const field = `response[${index}]`;
+  const entry = read.object(value, field);
+  const player = read.object(entry.player, `${field}.player`);
+  const playerId = read.id(player.id, `${field}.player.id`);
+  const update = new Date(
+    read.optionalText(entry.update, `${field}.update`) ?? Number.NaN,
+  );
+
+  return {
+    playerId,
+    player,
+    updatedAt: Number.isNaN(update.getTime()) ? null : update,
+    transfers: read
+      .array(entry.transfers, `${field}.transfers`)
+      .map((item, position) =>
+        transfer(item, `${field}.transfers[${position}]`, read),
+      ),
+  };
 }
 
 function transfer(

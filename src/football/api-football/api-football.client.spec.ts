@@ -315,6 +315,65 @@ describe('ApiFootballClient', () => {
     });
   });
 
+  describe('getSquad', () => {
+    const squad = (players: unknown[]) =>
+      Response.json(envelope([{ team: { id: 1 }, players }]));
+
+    it('reads age and photo, and names the fields that were given', async () => {
+      fetchMock.mockResolvedValue(
+        squad([
+          {
+            id: 7,
+            name: 'A. Example',
+            age: 25,
+            number: null,
+            position: 'Attacker',
+            photo: 'https://media.invalid/7.png',
+          },
+          { id: 8, name: 'B. Example', birth: { date: '2001-02-03' } },
+        ]),
+      );
+
+      expect((await client.getSquad(1, allowance)).data).toEqual([
+        {
+          id: 7,
+          name: 'A. Example',
+          shirtNumber: null,
+          age: 25,
+          photoUrl: 'https://media.invalid/7.png',
+          birthDate: null,
+          providedFields: ['id', 'name', 'age', 'position', 'photo'],
+        },
+        {
+          id: 8,
+          name: 'B. Example',
+          shirtNumber: null,
+          age: null,
+          photoUrl: null,
+          birthDate: '2001-02-03',
+          providedFields: ['id', 'name', 'birth'],
+        },
+      ]);
+    });
+
+    it('rejects an age of a wrong type', async () => {
+      fetchMock.mockResolvedValue(squad([{ id: 7, name: 'A', age: 'old' }]));
+
+      await expect(client.getSquad(1, allowance)).rejects.toThrow('.age');
+    });
+
+    it('sends one request on an allowance of one, and says why it failed', async () => {
+      fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
+
+      await expect(client.getSquad(1, new RequestAllowance(1))).rejects.toThrow(
+        'HTTP 503',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(client.waits).toEqual([]);
+    });
+  });
+
   describe('budget', () => {
     it('does not send what the daily budget refuses', async () => {
       reserve.mockRejectedValue(new ApiFootballBudgetExceededError('100'));

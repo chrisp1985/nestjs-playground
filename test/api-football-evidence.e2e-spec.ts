@@ -30,6 +30,7 @@ import { EvidenceRepository } from '../src/football/api-football/ingestion/evide
 import {
   citeTransfers,
   recentTransferFinding,
+  unidentifiedTransferGap,
 } from '../src/football/transfer-analysis/feasibility/transfer-feasibility.rules.js';
 import { ApiFootballRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/api-football-recruitment-evidence.source.js';
 import { CombinedRecruitmentEvidenceSource } from '../src/football/transfer-analysis/recruitment-evidence/combined-recruitment-evidence.source.js';
@@ -46,14 +47,58 @@ import { dateOfBirth } from './support/recruitment-evidence.fixtures.js';
  * from the real migrations and dropped afterwards: neither stored data nor
  * the real request ledger is touched. The provider is a stubbed fetch, and
  * every name is made up.
+ *
+ * It refuses to run against a database that is not on this machine, or on a
+ * connection that sees any schema but its own.
  */
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
+
+/** Checked before connecting. An unset host is refused, not defaulted. */
+function localHost(): string {
+  const host = process.env.DB_HOST;
+
+  if (host === undefined || !LOCAL_HOSTS.includes(host)) {
+    throw new Error(
+      `Refusing to run: DB_HOST must be one of ${LOCAL_HOSTS.join(', ')}`,
+    );
+  }
+
+  return host;
+}
+
+/** Unqualified names then resolve to the test schema or not at all. */
+async function assertIsolated(
+  dataSource: DataSource,
+  schema: string,
+): Promise<void> {
+  const [{ visible }]: { visible: string[] }[] = await dataSource.query(
+    `SELECT current_schemas(false)::text[] AS visible`,
+  );
+
+  if (visible.length !== 1 || visible[0] !== schema) {
+    throw new Error(
+      `Refusing to write: the connection sees [${visible.join(', ')}], not only ${schema}`,
+    );
+  }
+}
+
+/** A migration, unless it could leave the schema it is applied in. */
+function readMigration(file: string): string {
+  const sql = readFileSync(`db/init/${file}`, 'utf8');
+
+  if (/\bpublic"?\s*\.|\bsearch_path\b|\bset\s+schema\b/i.test(sql)) {
+    throw new Error(`Refusing to apply ${file}: it names a schema of its own`);
+  }
+
+  return sql;
+}
+
 describe('API-Football evidence (integration)', () => {
   const schema = `itest_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const today = new Date().toISOString().slice(0, 10);
   const daysAgo = (days: number) =>
     new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
-  const migration = () =>
-    readFileSync('db/init/13-api-football-evidence.sql', 'utf8');
+  const migration = () => readMigration('13-api-football-evidence.sql');
 
   let admin: DataSource;
   let dataSource: DataSource;
@@ -174,25 +219,22 @@ describe('API-Football evidence (integration)', () => {
   beforeAll(async () => {
     const connection = {
       type: 'postgres',
-      host: process.env.DB_HOST,
+      host: localHost(),
       port: Number(process.env.DB_PORT),
       database: process.env.DB_NAME,
       username: process.env.DB_USER,
       password: process.env.DB_PASSWORD,
       synchronize: false,
+      // Without public in the path, nothing here can reach the real tables.
+      extra: { options: `-c search_path=${schema}` },
     } as const;
 
     admin = await new DataSource(connection).initialize();
     await admin.query(`CREATE SCHEMA ${schema}`);
 
-    // Without public in the path, nothing here can reach the real tables.
-    dataSource = await new DataSource({
-      ...connection,
-      extra: { options: `-c search_path=${schema}` },
-    }).initialize();
-    await dataSource.query(
-      readFileSync('db/init/10-football-recruitment.sql', 'utf8'),
-    );
+    dataSource = await new DataSource(connection).initialize();
+    await assertIsolated(dataSource, schema);
+    await dataSource.query(readMigration('10-football-recruitment.sql'));
     await dataSource.query(migration());
 
     await dataSource.query(`
@@ -239,9 +281,12 @@ describe('API-Football evidence (integration)', () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     await dataSource.query(`
-      TRUNCATE football_player_identity_mappings, football_club_identity_mappings,
-        football_player_birth_evidence, football_player_transfer_evidence,
-        football_provider_images, football_provider_requests`);
+      TRUNCATE ${schema}.football_player_identity_mappings,
+        ${schema}.football_club_identity_mappings,
+        ${schema}.football_player_birth_evidence,
+        ${schema}.football_player_transfer_evidence,
+        ${schema}.football_provider_images,
+        ${schema}.football_provider_requests`);
   });
 
   afterAll(async () => {
@@ -704,6 +749,192 @@ describe('API-Football evidence (integration)', () => {
         }),
       );
       expect((await evidence()).completedTransfers).toHaveLength(2);
+    });
+
+    describe('withheld transfers', () => {
+      const store = (transfers: unknown[], id = 1) => {
+        provider[`/players/profiles?player=${id}`] = [profile(id, null)];
+        provider[`/transfers?player=${id}`] = [history(id, transfers)];
+      };
+
+      const withheld = (
+        fromClubId: string | null,
+        toClubId: string | null,
+        completedDate: string | null,
+        playerId = 'p_a',
+      ) => ({
+        recordId: expect.stringMatching(/^api-football:transfer:\d+$/),
+        source: 'API-Football',
+        playerId,
+        fromClubId,
+        toClubId,
+        completedDate,
+      });
+
+      const finding = async () => {
+        const { completedTransfers, withheldTransfers } = await evidence();
+        const cited = citeTransfers(completedTransfers, today);
+
+        return recentTransferFinding(
+          cited,
+          today,
+          365,
+          unidentifiedTransferGap(cited, withheldTransfers),
+        );
+      };
+
+      it('withholds all of them while the latest goes to an unmapped club', async () => {
+        store([move(daysAgo(400), 21, 11), move(daysAgo(40), 11, 99)]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toEqual([]);
+        expect(found.withheldTransfers).toEqual([
+          withheld('t_north', null, daysAgo(40)),
+          withheld('t_south', 't_north', daysAgo(400)),
+        ]);
+        expect(await finding()).toEqual({
+          status: 'unknown',
+          reason: 'later_transfer_unidentified',
+        });
+      });
+
+      it('gives them once the club is approved, and withholds them again when it is revoked', async () => {
+        store([move(daysAgo(400), 5, 11), move(daysAgo(40), 11, 21)]);
+        await ingest();
+
+        expect((await evidence()).completedTransfers).toHaveLength(2);
+        expect((await evidence()).withheldTransfers).toEqual([]);
+
+        await mappings.reject({
+          entity: 'club',
+          canonicalId: 't_south',
+          providerId: '21',
+          reviewedBy: 'Test Reviewer',
+          note: 'Wrong club.',
+        });
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toEqual([]);
+        expect(found.withheldTransfers).toEqual([
+          withheld('t_north', null, daysAgo(40)),
+          withheld(null, 't_north', daysAgo(400)),
+        ]);
+      });
+
+      it('withholds an earlier transfer to an unmapped club by itself', async () => {
+        store([move(daysAgo(400), 5, 99), move(daysAgo(40), 99, 11)]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toMatchObject([
+          { fromClubId: null, toClubId: 't_north', completedDate: daysAgo(40) },
+        ]);
+        expect(found.withheldTransfers).toEqual([
+          withheld(null, null, daysAgo(400)),
+        ]);
+        expect((await finding()).status).toBe('recent_transfer');
+      });
+
+      it('withholds both when one of the latest day goes to an unmapped club', async () => {
+        store([move(daysAgo(40), 21, 11), move(daysAgo(40), 11, 99)]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toEqual([]);
+        expect(found.withheldTransfers).toEqual([
+          withheld('t_south', 't_north', daysAgo(40)),
+          withheld('t_north', null, daysAgo(40)),
+        ]);
+      });
+
+      it('withholds undated transfers, last and without a date, and gives the dated', async () => {
+        store([
+          move(null, 21, 11),
+          move('0000-00-00', 11, 21),
+          move('2026-02-30', 11, 99),
+          move(daysAgo(400), 5, 99),
+          move(daysAgo(40), 21, 11),
+        ]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toMatchObject([
+          { toClubId: 't_north', completedDate: daysAgo(40) },
+        ]);
+        expect(found.withheldTransfers).toEqual([
+          withheld(null, null, daysAgo(400)),
+          withheld('t_south', 't_north', null),
+          withheld('t_north', 't_south', null),
+          withheld('t_north', null, null),
+        ]);
+        // Without a date none is known to be later.
+        expect(await finding()).toEqual({
+          status: 'recent_transfer',
+          reason: null,
+        });
+      });
+
+      it('holds an undated transfer when there is no other', async () => {
+        store([move(null, 21, 11)]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(found.completedTransfers).toEqual([]);
+        expect(found.withheldTransfers).toEqual([
+          withheld('t_south', 't_north', null),
+        ]);
+        expect((await finding()).status).toBe('unknown');
+      });
+
+      it('leaves out what is withdrawn, not completed yet or no move', async () => {
+        store([
+          move(null, 5, 21),
+          move(daysAgo(20), 11, 99),
+          move(daysAgo(40), 21, 11),
+        ]);
+        await ingest();
+        expect((await evidence()).withheldTransfers).toHaveLength(3);
+
+        // The first two are no longer listed.
+        store([
+          move(daysAgo(40), 21, 11),
+          move(daysAgo(-30), 11, 99),
+          move(daysAgo(10), 99, 99),
+          move(null, 99, 99),
+        ]);
+        await ingest();
+
+        const found = await evidence();
+
+        expect(await count('football_player_transfer_evidence')).toBe(6);
+        expect(found.completedTransfers).toMatchObject([
+          { toClubId: 't_north', completedDate: daysAgo(40) },
+        ]);
+        expect(found.withheldTransfers).toEqual([]);
+      });
+
+      it('withholds nothing of one player because of another', async () => {
+        await approve('player', 'p_b', 2);
+        store([move(daysAgo(40), 21, 11)]);
+        store([move(daysAgo(20), 11, 99), move(null, 21, 11)], 2);
+        await ingest();
+
+        const both = await evidence(['p_a', 'p_b']);
+
+        expect(both.completedTransfers).toMatchObject([{ playerId: 'p_a' }]);
+        expect(both.withheldTransfers).toEqual([
+          withheld('t_north', null, daysAgo(20), 'p_b'),
+          withheld('t_south', 't_north', null, 'p_b'),
+        ]);
+        expect((await evidence(['p_a'])).withheldTransfers).toEqual([]);
+      });
     });
   });
 

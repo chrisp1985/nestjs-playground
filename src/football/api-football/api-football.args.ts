@@ -78,6 +78,110 @@ export function parseIngestionArgs(argv: string[]): IngestionArgs | null {
   };
 }
 
+// --- Diagnostic --------------------------------------------------------------
+
+/** One page of transfers and the most pages of players, without a retry. */
+export const DEFAULT_DIAGNOSTIC_REQUEST_LIMIT = 6;
+export const MAX_DIAGNOSTIC_REQUEST_LIMIT = 10;
+
+export const DIAGNOSTIC_USAGE = `Usage:
+  npm run inspect:api-football -- --club <id> --season <year> [options]
+  npm run inspect:api-football -- --club <id> --squad [--dry-run]
+
+Reads the transfers and the players API-Football lists for one club with an
+approved identity mapping, and prints a summary. With --squad, reads its current
+squad instead, and compares it with the stored one. Stores no evidence and changes
+no mapping. Requests are recorded in the request ledger, as always.
+
+Options:
+  --club <id>          Application club id, e.g. t_2g37DO
+  --season <year>      The year the season starts in, e.g. 2025
+  --squad              The current squad only. Sends one request and never
+                       retries it; takes none of the options below but --dry-run
+  --max-requests <n>   Most requests to send, retries included (default ${DEFAULT_DIAGNOSTIC_REQUEST_LIMIT},
+                       at most ${MAX_DIAGNOSTIC_REQUEST_LIMIT}). The daily budget applies as well
+  --provider-player <n>  Also show everything listed for this API-Football player
+  --dry-run            Check the mapping and the daily budget. Sends no request
+  --help               Show this message`;
+
+export type DiagnosticArgs =
+  | {
+      mode: 'listings';
+      clubId: string;
+      season: number;
+      /** Shown in full, if listed. */
+      providerPlayerId: number | null;
+      maxRequests: number;
+      dryRun: boolean;
+    }
+  | { mode: 'squad'; clubId: string; maxRequests: 1; dryRun: boolean };
+
+/** Null for --help. */
+export function parseDiagnosticArgs(argv: string[]): DiagnosticArgs | null {
+  const { values } = parse(argv, {
+    ...REQUEST_OPTIONS,
+    // Repeatable only so that a second club is refused, not ignored.
+    club: { type: 'string', multiple: true },
+    season: { type: 'string' },
+    'provider-player': { type: 'string' },
+    squad: { type: 'boolean' },
+  });
+
+  if (values.help) {
+    return null;
+  }
+
+  const clubIds = ids(values.club, '--club') ?? [];
+
+  if (clubIds.length !== 1) {
+    throw new ApiFootballArgsError('exactly one --club is required');
+  }
+
+  const dryRun = values['dry-run'] === true;
+
+  if (values.squad) {
+    const unused = (
+      ['season', 'provider-player', 'max-requests'] as const
+    ).find((option) => values[option] !== undefined);
+
+    if (unused) {
+      throw new ApiFootballArgsError(`--${unused} does not go with --squad`);
+    }
+
+    return { mode: 'squad', clubId: clubIds[0], maxRequests: 1, dryRun };
+  }
+
+  return {
+    mode: 'listings',
+    clubId: clubIds[0],
+    season: integer(
+      required(values.season, '--season'),
+      '--season',
+      1900,
+      2100,
+      0,
+    ),
+    providerPlayerId:
+      values['provider-player'] === undefined
+        ? null
+        : integer(
+            values['provider-player'],
+            '--provider-player',
+            1,
+            Number.MAX_SAFE_INTEGER,
+            0,
+          ),
+    maxRequests: integer(
+      values['max-requests'],
+      '--max-requests',
+      1,
+      MAX_DIAGNOSTIC_REQUEST_LIMIT,
+      DEFAULT_DIAGNOSTIC_REQUEST_LIMIT,
+    ),
+    dryRun,
+  };
+}
+
 // --- Mapping -----------------------------------------------------------------
 
 export const MAPPING_USAGE = `Usage:

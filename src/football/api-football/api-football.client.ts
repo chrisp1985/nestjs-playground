@@ -7,6 +7,7 @@ import {
 } from './api-football-request-budget.js';
 import {
   ApiFootballAuthenticationError,
+  ApiFootballBudgetExceededError,
   ApiFootballNotConfiguredError,
   ApiFootballRateLimitError,
   ApiFootballRequestError,
@@ -17,10 +18,16 @@ import {
   DEFAULT_API_FOOTBALL_MIN_INTERVAL_MS,
   DEFAULT_API_FOOTBALL_TIMEOUT_MS,
 } from './api-football.limits.js';
+import {
+  groupTeamPlayers,
+  groupTeamTransfers,
+} from './api-football.grouping.js';
 import type {
   ApiFootballPlayerProfile,
   ApiFootballSquadPlayer,
   ApiFootballTeam,
+  ApiFootballTeamPlayer,
+  ApiFootballTeamTransfers,
   ApiFootballTransferHistory,
   Observed,
 } from './api-football.types.js';
@@ -28,7 +35,9 @@ import {
   parseEnvelope,
   parsePlayerProfiles,
   parseSquad,
+  parseTeamPlayers,
   parseTeams,
+  parseTeamTransfers,
   parseTransferHistory,
   type ApiFootballEnvelope,
 } from './api-football.validation.js';
@@ -154,6 +163,52 @@ export class ApiFootballClient {
     };
   }
 
+  /**
+   * The players of a team in a season, each once. The season is the year it
+   * starts in. Cut short by the budget or a failure, it gives nothing.
+   */
+  async getTeamPlayers(
+    teamId: number,
+    season: number,
+    allowance: RequestAllowance,
+  ): Promise<Observed<ApiFootballTeamPlayer[]>> {
+    const found = await this.list(
+      '/players',
+      { team: String(teamId), season: String(season) },
+      allowance,
+      (response, endpoint) =>
+        parseTeamPlayers(response, { endpoint, observedAt: new Date() }),
+    );
+
+    return { ...found, data: groupTeamPlayers(found.data) };
+  }
+
+  /**
+   * The transfers listed for a team, by player. Not known to be the whole
+   * career of any of them: that takes getTransferHistory.
+   */
+  async getTeamTransfers(
+    teamId: number,
+    allowance: RequestAllowance,
+  ): Promise<Observed<ApiFootballTeamTransfers>> {
+    const found = await this.list(
+      '/transfers',
+      { team: String(teamId) },
+      allowance,
+      (response, endpoint) =>
+        parseTeamTransfers(response, { endpoint, observedAt: new Date() }),
+    );
+
+    return {
+      ...found,
+      data: {
+        teamId,
+        coverage: 'team_listing_not_verified_as_career_history',
+        players: groupTeamTransfers(found.data),
+      },
+    };
+  }
+
   /** Every page of a listing, or an error when there are too many. */
   private async list<T>(
     path: string,
@@ -170,6 +225,19 @@ export class ApiFootballClient {
       const request =
         page === 1 ? endpoint : pathOf(path, { ...params, page: `${page}` });
       const envelope = await this.request(request, allowance);
+
+      // Otherwise a page that is ignored would pass for the one asked for.
+      if (
+        page > 1 &&
+        envelope.currentPage !== null &&
+        envelope.currentPage !== page
+      ) {
+        throw new ApiFootballValidationError(
+          request,
+          'paging.current',
+          'the requested page',
+        );
+      }
 
       totalPages = envelope.totalPages;
 
@@ -210,6 +278,13 @@ export class ApiFootballClient {
 
       if (attempt >= API_FOOTBALL_CLIENT_LIMITS.maxAttempts) {
         throw result.error;
+      }
+
+      // Says why the last request failed, and does not wait for nothing.
+      if (allowance.remaining < 1) {
+        throw new ApiFootballBudgetExceededError(
+          `${allowance.limit} requests in this run; the last one failed: ${result.error.message}`,
+        );
       }
 
       await this.wait(result.delayMs * attempt);

@@ -30,6 +30,13 @@ export interface ApiFootballSquadPlayer {
   id: number;
   name: string;
   shirtNumber: number | null;
+  /** In years, when the provider last updated it: no date of birth. */
+  age: number | null;
+  photoUrl: string | null;
+  /** Not documented for squads; read in case it is there. */
+  birthDate: string | null;
+  /** Names of the fields that came with a value, used here or not. */
+  providedFields: string[];
 }
 
 export interface ApiFootballTransferClub {
@@ -51,6 +58,53 @@ export interface ApiFootballTransferHistory {
   /** When the provider says it last updated the history. */
   updatedAt: Date | null;
   transfers: ApiFootballTransfer[];
+}
+
+/** One page of a team listing, as the source of what was read from it. */
+export interface ApiFootballPageSource {
+  /** Path and query of the page, e.g. "/players?team=42&season=2025&page=2". */
+  endpoint: string;
+  observedAt: Date;
+}
+
+/** One player of a team and season, however often the listing repeats them. */
+export interface ApiFootballTeamPlayer extends ApiFootballPlayerProfile {
+  /** Null, too, when the listing contradicts itself; see the next field. */
+  birthDate: string | null;
+  /** The dates given when there are several; otherwise empty. */
+  conflictingBirthDates: string[];
+  /** Teams named in the player's statistics; empty when none are. */
+  statisticsTeamIds: number[];
+  /** One for each entry about the player, so repeats can be counted. */
+  sources: ApiFootballPageSource[];
+}
+
+/** One transfer out of a team listing, with the entry it was read from. */
+export interface ApiFootballTransferObservation {
+  transfer: ApiFootballTransfer;
+  source: ApiFootballPageSource & {
+    /** When the provider says it last updated the entry. */
+    providerUpdatedAt: Date | null;
+  };
+}
+
+export interface ApiFootballPlayerObservations {
+  playerId: number;
+  playerName: string | null;
+  /** As listed, repeats included. May be empty. */
+  observations: ApiFootballTransferObservation[];
+}
+
+/**
+ * What the provider lists for a team. Deliberately not a set of
+ * ApiFootballTransferHistory: the documentation does not say whether a team
+ * listing has every transfer of a player, so none missing here is evidence
+ * that there was none, and the latest here may not be the player's latest.
+ */
+export interface ApiFootballTeamTransfers {
+  teamId: number;
+  coverage: 'team_listing_not_verified_as_career_history';
+  players: ApiFootballPlayerObservations[];
 }
 
 /** A response and the request it answers, for provenance. */

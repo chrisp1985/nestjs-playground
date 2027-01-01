@@ -260,12 +260,14 @@ export class IdentityMappingRepository {
   }
 
   /**
-   * Players without an approved mapping, with the club and shirt number of
-   * their latest ingested lineup. Selected by that club, or by player.
+   * Players without an approved mapping, or with `includeApproved` all of
+   * them, with the club and shirt number of their latest ingested lineup.
+   * Selected by that club, or by player.
    */
   async findUnmappedPlayers(filter: {
     clubIds: readonly string[] | null;
     playerIds: readonly string[] | null;
+    includeApproved?: boolean;
   }): Promise<CanonicalPlayer[]> {
     return this.dataSource.query(
       `SELECT
@@ -285,15 +287,20 @@ export class IdentityMappingRepository {
       JOIN football_players p ON p.player_id = latest.player_id
       JOIN football_clubs c ON c.club_id = latest.club_id
       WHERE ($2::text[] IS NULL OR latest.club_id = ANY($2))
-        AND NOT EXISTS (
+        AND ($4::boolean OR NOT EXISTS (
           SELECT 1
           FROM football_player_identity_mappings mapped
           WHERE mapped.provider = $1
             AND mapped.player_id = latest.player_id
             AND mapped.status = 'approved'
-        )
+        ))
       ORDER BY c.name, latest.club_id, p.name, latest.player_id`,
-      [API_FOOTBALL_PROVIDER, filter.clubIds, filter.playerIds],
+      [
+        API_FOOTBALL_PROVIDER,
+        filter.clubIds,
+        filter.playerIds,
+        filter.includeApproved ?? false,
+      ],
     );
   }
 }

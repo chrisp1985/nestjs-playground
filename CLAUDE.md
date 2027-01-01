@@ -10,6 +10,7 @@ NestJS 12 service (TypeScript, ES modules, Node 22, PostgreSQL 17 + pgvector). `
 - `npm run test:e2e`: the `academy`, `app` and `metrics` specs poll the real SQS queues.
 - `npm run ingest:football`, `npm run ingest:league-results`: call PitchAPI and write to the database. No dry run.
 - `npm run ingest:api-football`, `npm run map:api-football -- suggest-*`: call API-Football. `--dry-run` sends nothing and writes nothing.
+- `npm run inspect:api-football`: calls API-Football, 10 requests at most. Stores no evidence, but records its requests in the ledger. `--dry-run` sends nothing and writes nothing.
 - `scripts/test-*.ts`, `src/**/*-smoke.ts`: real PitchAPI, Voyage or Anthropic calls, despite the names.
 
 Also:

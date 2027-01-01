@@ -24,7 +24,8 @@
     "ingest:football": "node dist/football/ingestion/football-ingestion.cli.js",
     "ingest:league-results": "node dist/football/league-results/league-results-ingestion.cli.js",
     "map:api-football": "node dist/football/api-football/identity/identity-mapping.cli.js",
-    "ingest:api-football": "node dist/football/api-football/ingestion/api-football-ingestion.cli.js"
+    "ingest:api-football": "node dist/football/api-football/ingestion/api-football-ingestion.cli.js",
+    "inspect:api-football": "node dist/football/api-football/diagnostics/team-listing-diagnostic.cli.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",

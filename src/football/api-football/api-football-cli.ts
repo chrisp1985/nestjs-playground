@@ -9,7 +9,7 @@ import { ApiFootballArgsError } from './api-football.args.js';
 import { ApiFootballModule } from './api-football.module.js';
 
 /*
- * What the two API-Football commands share. They boot configuration, the
+ * What the API-Football commands share. They boot configuration, the
  * database connection and the API-Football module: no HTTP server, no queue
  * consumers and no PitchAPI client.
  */

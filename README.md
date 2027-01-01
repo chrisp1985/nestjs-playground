@@ -705,7 +705,7 @@ The age limits and the 0.3 points per game that counts as a material sporting st
 
 ### API-Football evidence
 
-[API-Football](https://www.api-football.com/documentation-v3) is an optional second provider, for dates of birth, transfer histories, player photos and club badges. PitchAPI stays the source of all match data, and its IDs stay the application's IDs. Two commands talk to API-Football; the running service never does. An analysis reads only what's already in the database, and works the same without a key, without any data and without the migration.
+[API-Football](https://www.api-football.com/documentation-v3) is an optional second provider, for dates of birth, transfer histories, player photos and club badges. PitchAPI stays the source of all match data, and its IDs stay the application's IDs. Three commands talk to API-Football; the running service never does. An analysis reads only what's already in the database, and works the same without a key, without any data and without the migration.
 
 #### Setting it up
 
@@ -717,7 +717,7 @@ The age limits and the 0.3 points per game that counts as a material sporting st
 
    PowerShell has no `<`, so there: `Get-Content -Raw db/init/13-api-football-evidence.sql | docker exec -i nestjs-playground-postgres psql -U appuser -d players -v ON_ERROR_STOP=1`
 
-2. Put your key in `.env` as `API_FOOTBALL_API_KEY`. Only the two commands read it. Never give it to a frontend.
+2. Put your key in `.env` as `API_FOOTBALL_API_KEY`. Only these commands read it. Never give it to a frontend.
 3. `npm run build`, as the commands run from `dist/`.
 
 | Variable                           | Default                              | Purpose                                                                  |
@@ -753,6 +753,22 @@ npm run ingest:api-football -- --limit 5 --max-requests 15
 Without `--player`, step 5 takes the approved players who were ingested longest ago. Players ingested in the last 24 hours are skipped; `--min-age-hours 0` includes them. A dry run sends no request and writes nothing, so it can't tell you what the provider would answer. `--help` on either command lists every option.
 
 In PowerShell, npm may swallow the `--`. If options don't arrive, run the file directly, e.g. `node dist/football/api-football/ingestion/api-football-ingestion.cli.js --limit 5 --dry-run`.
+
+#### Inspecting a whole club
+
+`inspect:api-football` reads what API-Football lists for one club with an approved mapping: its transfers (`/transfers?team=`) and its players in a season (`/players?team=&season=`). It prints counts and a few samples. It stores no evidence and changes no mapping; it only records its requests in the ledger.
+
+```bash
+npm run inspect:api-football -- --club <club id> --season 2025 --max-requests 6 --dry-run
+npm run inspect:api-football -- --club <club id> --season 2025 --max-requests 6
+```
+
+- It sends `--max-requests` requests at most, retries included: 6 unless you say otherwise, and never more than 10. A dry run sends none.
+- `--squad` (without `--season`) reads the current squad instead (`/players/squads?team=`) and compares it with the players whose latest ingested lineup was for the club, by the rules `suggest-players` uses. It sends one request, never retries it, and saves no candidates. A squad gives ages, but no dates of birth are documented for it.
+- `--provider-player <n>` also shows everything listed for one player, by API-Football ID.
+- Transfers usually take one request, and players one for every 20. A listing of more than 5 pages is refused after its first request. One that's cut short gives an error, never a partial result.
+- **A team's transfers aren't a player's history.** The documentation doesn't say whether they include moves between other clubs. `notInvolvingClub` counts those that do, but even then nothing shows that a history is complete. Ingestion still asks for each player.
+- API-Football says its free plan only gives the first 3 pages of a listing, so a larger one may fail there.
 
 #### Approving mappings
 
