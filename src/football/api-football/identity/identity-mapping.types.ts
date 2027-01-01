@@ -35,6 +35,8 @@ export interface IdentityMapping {
   reviewedBy: string | null;
   reviewedAt: Date | null;
   reviewNote: string | null;
+  /** When the row was last written, for an open one by a suggestion run. */
+  updatedAt: Date;
 }
 
 export interface MappingReview {

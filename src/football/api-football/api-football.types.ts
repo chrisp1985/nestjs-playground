@@ -79,6 +79,33 @@ export interface ApiFootballTeamPlayer extends ApiFootballPlayerProfile {
   sources: ApiFootballPageSource[];
 }
 
+/** What one page of a listing said about itself, before it was parsed. */
+export interface ApiFootballPageReport {
+  endpoint: string;
+  /** Null when the provider did not say. */
+  currentPage: number | null;
+  totalPages: number | null;
+  reportedResults: number | null;
+  /** Entries the page really had. */
+  entries: number;
+}
+
+/**
+ * As much of a team's players as could be read, for diagnostics only: unlike
+ * ApiFootballTeamPlayer[] from getTeamPlayers, it may be cut short.
+ */
+export interface ApiFootballTeamPlayerPages {
+  pages: ApiFootballPageReport[];
+  /**
+   * Whether every page was read; null when the provider gave no page count,
+   * or not the same one on every page.
+   */
+  allPagesRead: boolean | null;
+  players: ApiFootballTeamPlayer[];
+  /** Why reading stopped early; null when it did not. */
+  failure: string | null;
+}
+
 /** One transfer out of a team listing, with the entry it was read from. */
 export interface ApiFootballTransferObservation {
   transfer: ApiFootballTransfer;

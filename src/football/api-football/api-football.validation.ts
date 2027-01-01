@@ -26,6 +26,10 @@ export interface ApiFootballEnvelope {
   totalPages: number;
   /** The page this is, when the provider says so. */
   currentPage: number | null;
+  /** The page count as given; null when the provider gave none. */
+  reportedPages: number | null;
+  /** The provider's own count of entries, for diagnostics; null if unusable. */
+  reportedResults: number | null;
   response: unknown[];
 }
 
@@ -98,14 +102,21 @@ export function parseEnvelope(
 
   // With an error, the rest of the envelope is not relied on.
   if (Object.keys(errors).length > 0) {
-    return { errors, totalPages: 1, currentPage: null, response: [] };
+    return {
+      errors,
+      totalPages: 1,
+      currentPage: null,
+      reportedPages: null,
+      reportedResults: null,
+      response: [],
+    };
   }
 
-  const paging =
-    envelope.paging === undefined || envelope.paging === null
-      ? { total: 1, current: null }
-      : read.object(envelope.paging, 'paging');
-  const { total, current } = paging;
+  const hasPaging = envelope.paging !== undefined && envelope.paging !== null;
+  const { total, current } = hasPaging
+    ? read.object(envelope.paging, 'paging')
+    : { total: 1, current: null };
+  const { results } = envelope;
 
   if (!Number.isSafeInteger(total) || (total as number) < 0) {
     read.fail('paging.total', 'a non-negative integer');
@@ -115,6 +126,11 @@ export function parseEnvelope(
     errors,
     totalPages: Math.max(1, total as number),
     currentPage: read.optionalId(current, 'paging.current'),
+    reportedPages: hasPaging ? (total as number) : null,
+    reportedResults:
+      Number.isSafeInteger(results) && (results as number) >= 0
+        ? (results as number)
+        : null,
     response: read.array(envelope.response, 'response'),
   };
 }

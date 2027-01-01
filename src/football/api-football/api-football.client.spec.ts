@@ -211,6 +211,35 @@ describe('ApiFootballClient', () => {
       expect(reserve).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+      ['falls', [3, 2], 2],
+      ['falls to one page', [2, 1], 2],
+      ['grows', [2, 3], 2],
+      ['grows on a later page', [3, 3, 4], 3],
+      ['is no longer given', [3, null], 2],
+    ])(
+      'fails without retrying when the page count %s',
+      async (_name, totals, requests) => {
+        totals.forEach((total, index) =>
+          fetchMock.mockResolvedValueOnce(
+            Response.json(
+              envelope([profile(index + 1)], {
+                paging: total && { current: index + 1, total },
+              }),
+            ),
+          ),
+        );
+
+        const error = await client
+          .searchPlayerProfiles('example', allowance)
+          .catch((reason: unknown) => reason);
+
+        expect(error).toBeInstanceOf(ApiFootballValidationError);
+        expect(error).toMatchObject({ field: 'paging.total', stopsRun: false });
+        expect(fetchMock).toHaveBeenCalledTimes(requests);
+      },
+    );
+
     it('gives up on a listing that is too long, after one request', async () => {
       fetchMock.mockResolvedValue(
         Response.json(envelope([profile(1)], { paging: { total: 6 } })),

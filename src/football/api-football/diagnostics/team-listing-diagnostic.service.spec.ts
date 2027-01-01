@@ -47,10 +47,11 @@ describe('TeamListingDiagnosticService', () => {
   const getTeamPlayers = vi.fn();
   const getTeamTransfers = vi.fn();
   const getSquad = vi.fn();
+  const inspectTeamPlayers = vi.fn();
   const list = vi.fn();
   const findUnmappedPlayers = vi.fn();
   const service = new TeamListingDiagnosticService(
-    { getTeamPlayers, getTeamTransfers, getSquad },
+    { getTeamPlayers, getTeamTransfers, getSquad, inspectTeamPlayers },
     { remaining: async () => 90, dailyLimit: 100 },
     { list, findUnmappedPlayers },
   );
@@ -262,6 +263,119 @@ describe('TeamListingDiagnosticService', () => {
       });
       expect(getSquad).toHaveBeenCalledTimes(1);
     });
+  });
+
+  describe('inspectProfiles', () => {
+    const three = new RequestAllowance(3);
+    const inspectProfiles = (dryRun = false) =>
+      service.inspectProfiles({
+        clubId: 't_1',
+        season: 2026,
+        allowance: three,
+        dryRun,
+      });
+    const answer = (allPagesRead: boolean | null, failure: string | null) =>
+      inspectTeamPlayers.mockResolvedValue({
+        endpoint: '/players?team=42&season=2026',
+        observedAt,
+        data: {
+          pages: [],
+          allPagesRead,
+          failure,
+          players: [
+            player(7, { photoUrl: 'https://media.invalid/7.png' }),
+            player(8, {
+              birthDate: null,
+              conflictingBirthDates: ['2001-02-03', '2002-02-03'],
+            }),
+          ],
+        },
+      });
+
+    beforeEach(() => {
+      list.mockImplementation(async (entity: string) =>
+        entity === 'club'
+          ? [{ canonicalName: 'Club', providerId: '42' }]
+          : [
+              { canonicalId: 'p_1', canonicalName: 'One', providerId: '7' },
+              { canonicalId: 'p_2', canonicalName: 'Two', providerId: '9' },
+            ],
+      );
+      findUnmappedPlayers.mockResolvedValue([{ playerId: 'p_1' }]);
+    });
+
+    it('shows the budget and sends nothing in a dry run', async () => {
+      expect(await inspectProfiles(true)).toMatchObject({
+        plan: {
+          maxRequests: 3,
+          pagesWithoutRetries: [
+            '/players?team=42&season=2026',
+            '/players?team=42&season=2026&page=2',
+            '/players?team=42&season=2026&page=3',
+          ],
+        },
+        canonicalPlayers: 1,
+        approvedMappings: { total: 2, atClub: 1 },
+        profiles: null,
+        comparison: null,
+        requests: { used: 0, runLimit: 3 },
+      });
+      expect(inspectTeamPlayers).not.toHaveBeenCalled();
+    });
+
+    it('compares the players with the approved mappings', async () => {
+      answer(true, null);
+
+      const report = await inspectProfiles();
+
+      expect(inspectTeamPlayers).toHaveBeenCalledExactlyOnceWith(
+        42,
+        2026,
+        three,
+      );
+      expect(getTeamTransfers).not.toHaveBeenCalled();
+      expect(report).toMatchObject({
+        profiles: {
+          players: 2,
+          withDateOfBirth: 1,
+          withPhoto: 1,
+          allPagesRead: true,
+        },
+        comparison: {
+          approved: [
+            {
+              playerId: 'p_1',
+              atClub: true,
+              outcome: 'listed',
+              birthDate: '2001-02-03',
+              hasPhoto: true,
+            },
+            { playerId: 'p_2', atClub: false, outcome: 'not_listed' },
+          ],
+          listedWithoutApprovedMapping: 1,
+        },
+        failures: [],
+      });
+      expect(report.profiles?.list).toMatchObject([
+        { id: 7, conflictingBirthDates: [] },
+        { id: 8, conflictingBirthDates: ['2001-02-03', '2002-02-03'] },
+      ]);
+    });
+
+    it.each([
+      [false, 'cut short'],
+      [null, null],
+    ])(
+      'does not take a player for absent when allPagesRead is %s',
+      async (allPagesRead, failure) => {
+        answer(allPagesRead, failure);
+
+        const report = await inspectProfiles();
+
+        expect(report.comparison?.approved[1].outcome).toBe('unknown');
+        expect(report.failures).toHaveLength(failure === null ? 0 : 1);
+      },
+    );
   });
 
   it('stops when the requests are used up', async () => {

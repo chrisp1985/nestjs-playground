@@ -41,6 +41,7 @@ const mapping = (
   reviewedBy: null,
   reviewedAt: null,
   reviewNote: null,
+  updatedAt: new Date('2026-01-02T00:00:00Z'),
 });
 
 const outcomes = (...args: Parameters<typeof compareSquad>) =>

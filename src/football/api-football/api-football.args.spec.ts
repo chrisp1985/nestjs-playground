@@ -65,6 +65,21 @@ describe('parseDiagnosticArgs', () => {
     expect(parseDiagnosticArgs(['--help'])).toBeNull();
   });
 
+  it('holds profiles to 3 requests', () => {
+    const profiles = [...club, ...season, '--profiles'];
+
+    expect(parseDiagnosticArgs(profiles)).toEqual({
+      mode: 'profiles',
+      clubId: 't_1',
+      season: 2025,
+      maxRequests: 3,
+      dryRun: false,
+    });
+    expect(() =>
+      parseDiagnosticArgs([...profiles, '--max-requests', '4']),
+    ).toThrow(ApiFootballArgsError);
+  });
+
   it('holds a squad to one request', () => {
     expect(parseDiagnosticArgs([...club, '--squad'])).toEqual({
       mode: 'squad',
@@ -81,6 +96,9 @@ describe('parseDiagnosticArgs', () => {
     [[...club, '--season', '25']],
     [[...club, ...season, '--squad']],
     [[...club, '--squad', '--max-requests', '2']],
+    [[...club, '--squad', '--profiles']],
+    [[...club, '--profiles']],
+    [[...club, ...season, '--profiles', '--provider-player', '7']],
     [[...club, ...season, '--provider-player', 'x']],
     [[...club, ...season, '--max-requests', '11']],
     [[...club, ...season, '--max-requests', '0']],
@@ -112,6 +130,22 @@ describe('parseMappingArgs', () => {
     });
   });
 
+  it('reads the batch review commands', () => {
+    expect(
+      parseMappingArgs(['review', '--club', 't_1', '--out', 'x.json']),
+    ).toEqual({ command: 'review', clubId: 't_1', out: 'x.json' });
+    expect(
+      parseMappingArgs(
+        'approve-batch --file x.json --reviewed-by Sam --dry-run'.split(' '),
+      ),
+    ).toEqual({
+      command: 'approve-batch',
+      file: 'x.json',
+      reviewedBy: 'Sam',
+      dryRun: true,
+    });
+  });
+
   it('needs clubs or players to suggest for', () => {
     expect(() => parseMappingArgs(['suggest-players'])).toThrow(
       '--club or --player',
@@ -121,6 +155,11 @@ describe('parseMappingArgs', () => {
   it.each([
     [[]],
     [['approve-all']],
+    [['review', '--club', 't_1']],
+    [['review', '--club', 't_1', '--club', 't_2', '--out', 'x.json']],
+    [['approve-batch', '--file', 'x.json']],
+    [['approve-batch', '--file', 'x.json', '--reviewed-by', ' ']],
+    [['approve-batch', '--reviewed-by', 'Sam']],
     [['list', '--type', 'league']],
     [['reject', '--type', 'club', '--id', 't_1', '--provider-id', 'x']],
   ])('rejects %j', (argv) => {

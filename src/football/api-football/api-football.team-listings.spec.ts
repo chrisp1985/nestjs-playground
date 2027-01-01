@@ -191,6 +191,120 @@ describe('team listings of ApiFootballClient', () => {
     });
   });
 
+  describe('inspectTeamPlayers', () => {
+    const read = async () =>
+      (await client.inspectTeamPlayers(TEAM, 2025, allowance)).data;
+
+    beforeEach(() => {
+      allowance = new RequestAllowance(3);
+    });
+
+    it('reports what every page says about itself', async () => {
+      fetchMock
+        .mockResolvedValueOnce(
+          Response.json({
+            errors: [],
+            results: 1,
+            paging: { current: 1, total: 2 },
+            response: [player(1)],
+          }),
+        )
+        .mockResolvedValueOnce(page([player(2)], 2, 2));
+
+      expect(await read()).toMatchObject({
+        pages: [
+          {
+            endpoint: '/players?team=42&season=2025',
+            currentPage: 1,
+            totalPages: 2,
+            reportedResults: 1,
+            entries: 1,
+          },
+          {
+            endpoint: '/players?team=42&season=2025&page=2',
+            reportedResults: null,
+          },
+        ],
+        allPagesRead: true,
+        players: [{ id: 1 }, { id: 2 }],
+        failure: null,
+      });
+    });
+
+    it('keeps the pages read when the allowance ends', async () => {
+      let current = 0;
+      fetchMock.mockImplementation(async () => {
+        current += 1;
+        return page([player(current)], current, 6);
+      });
+
+      const found = await read();
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(reserve).toHaveBeenCalledTimes(3);
+      expect(found.players).toHaveLength(3);
+      expect(found.allPagesRead).toBe(false);
+      expect(found.failure).toContain('3 requests in this run');
+    });
+
+    it('counts retries against the allowance', async () => {
+      fetchMock
+        .mockResolvedValueOnce(page([player(1)], 1, 2))
+        .mockImplementation(async () => new Response(null, { status: 503 }));
+
+      const found = await read();
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(found.players).toHaveLength(1);
+      expect(found.allPagesRead).toBe(false);
+    });
+
+    it('does not claim to be complete without a page count', async () => {
+      fetchMock.mockResolvedValue(
+        Response.json({ errors: [], response: [player(1)] }),
+      );
+
+      expect(await read()).toMatchObject({
+        pages: [{ totalPages: null }],
+        allPagesRead: null,
+        failure: null,
+      });
+    });
+
+    it.each([
+      ['falls', [3, 2]],
+      ['grows', [2, 3, 3]],
+    ])(
+      'does not claim to be complete when the page count %s',
+      async (_name, totals) => {
+        totals.forEach((total, index) =>
+          fetchMock.mockResolvedValueOnce(
+            page([player(index + 1)], index + 1, total),
+          ),
+        );
+
+        const found = await read();
+
+        expect(fetchMock).toHaveBeenCalledTimes(totals.length);
+        expect(found.pages.map(({ totalPages }) => totalPages)).toEqual(totals);
+        expect(found).toMatchObject({ allPagesRead: null, failure: null });
+      },
+    );
+
+    it('reports a provider error, such as a season outside the plan', async () => {
+      fetchMock.mockResolvedValue(
+        Response.json({ errors: { plan: 'x' }, response: [] }),
+      );
+
+      expect(await read()).toMatchObject({
+        pages: [],
+        allPagesRead: false,
+        failure: expect.stringContaining('plan'),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('getTeamTransfers', () => {
     const read = () => client.getTeamTransfers(TEAM, allowance);
 

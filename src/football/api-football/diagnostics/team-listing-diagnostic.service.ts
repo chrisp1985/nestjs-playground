@@ -3,11 +3,12 @@ import {
   ApiFootballRequestBudget,
   type RequestAllowance,
 } from '../api-football-request-budget.js';
-import { ApiFootballClient } from '../api-football.client.js';
+import { ApiFootballClient, teamPlayersPage } from '../api-football.client.js';
 import { ApiFootballError } from '../api-football.errors.js';
 import type {
   ApiFootballSquadPlayer,
   ApiFootballTeamPlayer,
+  ApiFootballTeamPlayerPages,
   ApiFootballTeamTransfers,
   ApiFootballTransfer,
   Observed,
@@ -18,6 +19,10 @@ import {
   MAPPING_STATUSES,
 } from '../identity/identity-mapping.types.js';
 import { realDate, transferEntries } from '../ingestion/evidence.mapper.js';
+import {
+  compareWithApproved,
+  type ApprovedComparison,
+} from './approved-comparison.js';
 import { compareSquad, type SquadComparison } from './squad-comparison.js';
 
 /** Players shown of each listing; the rest is only counted. */
@@ -65,6 +70,22 @@ export interface SquadDiagnostic {
   requests: RequestUse;
 }
 
+export interface ProfilesDiagnostic {
+  dryRun: boolean;
+  club: TeamListingDiagnostic['club'];
+  season: number;
+  /** The most that can be sent; retries use up the same allowance. */
+  plan: { maxRequests: number; pagesWithoutRetries: string[] };
+  /** Players whose latest ingested lineup was for the club. */
+  canonicalPlayers: number;
+  approvedMappings: { total: number; atClub: number };
+  /** Null in a dry run. */
+  profiles: ReturnType<typeof summarizeProfiles> | null;
+  comparison: ApprovedComparison | null;
+  failures: { listing: 'profiles'; reason: string }[];
+  requests: RequestUse;
+}
+
 /**
  * Shows what API-Football lists for one club, to judge whether evidence could
  * be ingested from it. Has no access to the evidence tables, and only reads
@@ -76,7 +97,7 @@ export class TeamListingDiagnosticService {
     @Inject(ApiFootballClient)
     private readonly client: Pick<
       ApiFootballClient,
-      'getTeamPlayers' | 'getTeamTransfers' | 'getSquad'
+      'getTeamPlayers' | 'getTeamTransfers' | 'getSquad' | 'inspectTeamPlayers'
     >,
     @Inject(ApiFootballRequestBudget)
     private readonly budget: Pick<
@@ -197,6 +218,56 @@ export class TeamListingDiagnosticService {
     };
   }
 
+  /** The players of a season, against the approved mappings. */
+  async inspectProfiles({
+    clubId,
+    season,
+    allowance,
+    dryRun,
+  }: Omit<
+    TeamListingDiagnosticOptions,
+    'providerPlayerId'
+  >): Promise<ProfilesDiagnostic> {
+    const club = await this.approvedClub(clubId);
+    const teamId = Number(club.providerClubId);
+    // Read before any request, which a failure here would waste.
+    const players = await this.mappings.findUnmappedPlayers({
+      clubIds: [clubId],
+      playerIds: null,
+      includeApproved: true,
+    });
+    const approved = await this.mappings.list('player', ['approved']);
+    const atClub = new Set(players.map(({ playerId }) => playerId));
+    const found = dryRun
+      ? null
+      : await this.client.inspectTeamPlayers(teamId, season, allowance);
+    const failure = found?.data.failure ?? null;
+
+    return {
+      dryRun,
+      club,
+      season,
+      plan: {
+        maxRequests: allowance.limit,
+        pagesWithoutRetries: Array.from(
+          { length: allowance.limit },
+          (_, index) => teamPlayersPage(teamId, season, index + 1),
+        ),
+      },
+      canonicalPlayers: players.length,
+      approvedMappings: {
+        total: approved.length,
+        atClub: approved.filter(({ canonicalId }) => atClub.has(canonicalId))
+          .length,
+      },
+      profiles: found && summarizeProfiles(found, teamId),
+      comparison: found && compareWithApproved(approved, atClub, found.data),
+      failures:
+        failure === null ? [] : [{ listing: 'profiles', reason: failure }],
+      requests: await this.requestUse(allowance),
+    };
+  }
+
   private async approvedClub(
     clubId: string,
   ): Promise<TeamListingDiagnostic['club']> {
@@ -223,6 +294,38 @@ export class TeamListingDiagnosticService {
       dailyLimit: this.budget.dailyLimit,
     };
   }
+}
+
+function summarizeProfiles(
+  { endpoint, observedAt, data }: Observed<ApiFootballTeamPlayerPages>,
+  teamId: number,
+) {
+  const {
+    requestedPlayer: _,
+    sample: __,
+    ...counts
+  } = summarizePlayers(
+    { endpoint, observedAt, data: data.players },
+    teamId,
+    null,
+  );
+
+  return {
+    ...counts,
+    pages: data.pages,
+    /** Of the listing. Not that the listing has the whole squad. */
+    allPagesRead: data.allPagesRead,
+    // All of them: nothing is stored, so this is the only record of the run.
+    list: data.players.map(
+      ({ id, name, birthDate, conflictingBirthDates, photoUrl }) => ({
+        id,
+        name,
+        birthDate,
+        conflictingBirthDates,
+        photoUrl,
+      }),
+    ),
+  };
 }
 
 function summarizeSquad({

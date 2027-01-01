@@ -8,6 +8,7 @@ import {
 import {
   ApiFootballAuthenticationError,
   ApiFootballBudgetExceededError,
+  ApiFootballError,
   ApiFootballNotConfiguredError,
   ApiFootballRateLimitError,
   ApiFootballRequestError,
@@ -27,6 +28,7 @@ import type {
   ApiFootballSquadPlayer,
   ApiFootballTeam,
   ApiFootballTeamPlayer,
+  ApiFootballTeamPlayerPages,
   ApiFootballTeamTransfers,
   ApiFootballTransferHistory,
   Observed,
@@ -184,6 +186,63 @@ export class ApiFootballClient {
   }
 
   /**
+   * The same listing for diagnostics: keeps what was read when the allowance
+   * or a failure cuts it short, and says so. Never a source of evidence.
+   */
+  async inspectTeamPlayers(
+    teamId: number,
+    season: number,
+    allowance: RequestAllowance,
+  ): Promise<Observed<ApiFootballTeamPlayerPages>> {
+    const endpoint = teamPlayersPage(teamId, season, 1);
+    const pages: ApiFootballTeamPlayerPages['pages'] = [];
+    const entries: ApiFootballTeamPlayer[] = [];
+    let failure: string | null = null;
+    let totalPages = 1;
+
+    try {
+      for (let page = 1; page <= totalPages; page += 1) {
+        const request = teamPlayersPage(teamId, season, page);
+        const envelope = await this.request(request, allowance);
+
+        pages.push({
+          endpoint: request,
+          currentPage: envelope.currentPage,
+          totalPages: envelope.reportedPages,
+          reportedResults: envelope.reportedResults,
+          entries: envelope.response.length,
+        });
+        assertRequestedPage(envelope, page, request);
+        totalPages = envelope.totalPages;
+        entries.push(
+          ...parseTeamPlayers(envelope.response, {
+            endpoint: request,
+            observedAt: new Date(),
+          }),
+        );
+      }
+    } catch (error: unknown) {
+      if (!(error instanceof ApiFootballError)) {
+        throw error;
+      }
+
+      failure = error.message;
+    }
+
+    return {
+      endpoint,
+      observedAt: new Date(),
+      data: {
+        pages,
+        allPagesRead:
+          failure !== null ? false : agreeOnPageCount(pages) ? true : null,
+        players: groupTeamPlayers(entries),
+        failure,
+      },
+    };
+  }
+
+  /**
    * The transfers listed for a team, by player. Not known to be the whole
    * career of any of them: that takes getTransferHistory.
    */
@@ -209,7 +268,11 @@ export class ApiFootballClient {
     };
   }
 
-  /** Every page of a listing, or an error when there are too many. */
+  /**
+   * Every page of a listing. An error when there are too many, or when the
+   * page count changes on the way: a page may then be missing, and what is
+   * missing from a transfer history is stored as withdrawn.
+   */
   private async list<T>(
     path: string,
     params: Record<string, string>,
@@ -219,6 +282,7 @@ export class ApiFootballClient {
     const endpoint = pathOf(path, params);
     const items: T[] = [];
     let totalPages = 1;
+    let firstCount: number | null = null;
 
     for (let page = 1; page <= totalPages; page += 1) {
       // Not every endpoint takes a page, so the first one is left implicit.
@@ -226,20 +290,17 @@ export class ApiFootballClient {
         page === 1 ? endpoint : pathOf(path, { ...params, page: `${page}` });
       const envelope = await this.request(request, allowance);
 
-      // Otherwise a page that is ignored would pass for the one asked for.
-      if (
-        page > 1 &&
-        envelope.currentPage !== null &&
-        envelope.currentPage !== page
-      ) {
+      assertRequestedPage(envelope, page, request);
+
+      if (page === 1) {
+        ({ totalPages, reportedPages: firstCount } = envelope);
+      } else if (envelope.reportedPages !== firstCount) {
         throw new ApiFootballValidationError(
           request,
-          'paging.current',
-          'the requested page',
+          'paging.total',
+          'the same on every page',
         );
       }
-
-      totalPages = envelope.totalPages;
 
       if (totalPages > API_FOOTBALL_CLIENT_LIMITS.maxPages) {
         throw new ApiFootballRequestError(
@@ -404,6 +465,42 @@ export class ApiFootballClient {
 
 function pathOf(path: string, params: Record<string, string>): string {
   return `${path}?${new URLSearchParams(params)}`;
+}
+
+/** Path and query of one page of a team's players; the first is implicit. */
+export function teamPlayersPage(
+  teamId: number,
+  season: number,
+  page: number,
+): string {
+  return pathOf('/players', {
+    team: String(teamId),
+    season: String(season),
+    ...(page > 1 && { page: String(page) }),
+  });
+}
+
+/** Whether every page gave a page count, and the same one. */
+function agreeOnPageCount(pages: ApiFootballTeamPlayerPages['pages']): boolean {
+  return pages.every(
+    ({ totalPages }) =>
+      totalPages !== null && totalPages === pages[0].totalPages,
+  );
+}
+
+/** Otherwise a page that is ignored would pass for the one asked for. */
+function assertRequestedPage(
+  { currentPage }: ApiFootballEnvelope,
+  page: number,
+  request: string,
+): void {
+  if (page > 1 && currentPage !== null && currentPage !== page) {
+    throw new ApiFootballValidationError(
+      request,
+      'paging.current',
+      'the requested page',
+    );
+  }
 }
 
 /** The entry asked for; any other in its place is a fault of the provider. */

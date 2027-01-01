@@ -29,7 +29,9 @@ async function main(): Promise<void> {
     const report =
       args.mode === 'squad'
         ? await diagnostic.inspectSquad({ ...args, allowance })
-        : await diagnostic.inspect({ ...args, allowance });
+        : args.mode === 'profiles'
+          ? await diagnostic.inspectProfiles({ ...args, allowance })
+          : await diagnostic.inspect({ ...args, allowance });
 
     console.log(JSON.stringify(report, null, 2));
 

@@ -178,7 +178,16 @@ export class IdentitySuggestionService {
         for (const player of members) {
           const matches = squadCandidates(player, squad);
 
-          found.candidates.push(...matches);
+          found.candidates.push(
+            ...matches.map((match) => ({
+              ...match,
+              evidence: {
+                ...match.evidence,
+                observedClubId: clubId,
+                providerClubId: String(teamId),
+              },
+            })),
+          );
 
           if (matches.length === 0) {
             missing.push(player);
@@ -274,6 +283,8 @@ export class IdentitySuggestionService {
           canonicalName: player.name,
           nameMatch: match,
           observedClub: player.clubName,
+          observedClubId: player.clubId,
+          providerClubId: String(teamId),
           transferInvolvingObservedClub: playedForClub,
           providerDateOfBirth: profile.birthDate,
           references: [endpoint, history.endpoint],
@@ -454,9 +465,11 @@ export function squadCandidates(
               inCurrentSquad: true,
               observedShirtNumber: player.shirtNumber,
               providerShirtNumber: other.shirtNumber,
+              // Null when either is unknown: that is not a difference.
               sameShirtNumber:
-                player.shirtNumber !== null &&
-                player.shirtNumber === String(other.shirtNumber),
+                player.shirtNumber === null || other.shirtNumber === null
+                  ? null
+                  : player.shirtNumber === String(other.shirtNumber),
               references: [endpoint],
             },
           },

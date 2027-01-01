@@ -717,6 +717,8 @@ The age limits and the 0.3 points per game that counts as a material sporting st
 
    PowerShell has no `<`, so there: `Get-Content -Raw db/init/13-api-football-evidence.sql | docker exec -i nestjs-playground-postgres psql -U appuser -d players -v ON_ERROR_STOP=1`
 
+   Then apply `db/init/14-identity-mapping-reviews.sql` the same way. Without it, approving and rejecting mappings is refused, because the decision couldn't be logged. It copies the latest decision on each mapping into the log, and can be applied again safely.
+
 2. Put your key in `.env` as `API_FOOTBALL_API_KEY`. Only these commands read it. Never give it to a frontend.
 3. `npm run build`, as the commands run from `dist/`.
 
@@ -765,6 +767,7 @@ npm run inspect:api-football -- --club <club id> --season 2025 --max-requests 6
 
 - It sends `--max-requests` requests at most, retries included: 6 unless you say otherwise, and never more than 10. A dry run sends none.
 - `--squad` (without `--season`) reads the current squad instead (`/players/squads?team=`) and compares it with the players whose latest ingested lineup was for the club, by the rules `suggest-players` uses. It sends one request, never retries it, and saves no candidates. A squad gives ages, but no dates of birth are documented for it.
+- `--profiles` (with `--season`) reads only the season's players, and sends 3 requests at most, retries included. It reports the paging of each page and every player's ID, date of birth and photo URL, and looks up the approved player mappings by ID. Unlike the other modes it keeps the pages it read if it's cut short: `allPagesRead` is then `false`, and an approved player who wasn't seen is `unknown`, not absent. It's `null`, with the same effect, if the provider gave no page count or not the same one on every page.
 - `--provider-player <n>` also shows everything listed for one player, by API-Football ID.
 - Transfers usually take one request, and players one for every 20. A listing of more than 5 pages is refused after its first request. One that's cut short gives an error, never a partial result.
 - **A team's transfers aren't a player's history.** The documentation doesn't say whether they include moves between other clubs. `notInvolvingClub` counts those that do, but even then nothing shows that a history is complete. Ingestion still asks for each player.
@@ -781,6 +784,40 @@ Nothing is ever approved automatically. A mapping is one of:
 
 Squads list players as "B. Saka", so compare the `evidence` of a suggestion (shirt numbers, for one) before approving it. `npm run map:api-football -- list --type player --status ambiguous` shows what's waiting. If nothing was found, look the ID up yourself and approve it with a note.
 
+#### Reviewing a club's players together
+
+`review` and `approve-batch` do the same for several players at once. Neither sends a request.
+
+```bash
+# 1. Write the club's suggested and ambiguous player mappings to a new file
+npm run map:api-football -- review --club <club id> --out review.json
+
+# 2. In the file, set "decision" to "approve" for each mapping you checked.
+#    Where "noteRequired" is true, say in "note" what the approval rests on
+
+# 3. Check the selection, then approve it
+npm run map:api-football -- approve-batch --file review.json --reviewed-by "<your name>" --dry-run
+npm run map:api-football -- approve-batch --file review.json --reviewed-by "<your name>"
+```
+
+- Each mapping shows both names, both IDs, both shirt numbers, the matching evidence and any mapping that competes for the same player or the same API-Football player. `updatedAt` says when it was last suggested or changed, as a squad it was found in may be out of date. The club's own mappings are shown too, but are approved with `approve`.
+- `blockedBy` lists the approved mappings that rule this one out. Unless it's empty, approving this one is refused, even with a note, until those are rejected.
+- Every `decision` starts as `null`, and a file where nothing is marked is refused. There's no option to approve them all.
+- The rules are those of `approve`. That includes a new one: a suggested player needs a note if the club mapping it was found through is no longer approved (`clubMappingApproved` is `false`), or if the suggestion is older than this check. Suggest the players again to renew it. A batch also refuses a player or API-Football ID that's selected twice, and **a mapping that changed since the report**, including one rejected in the meantime: create a new report and look again. Leave `reviewToken` as it is, as that's what this check uses.
+- It's all or nothing: if one mapping is refused, none is approved, `results` says why, and the exit code is 1.
+- Running it again changes nothing. What's approved already is reported as `already_approved`, with its first reviewer and time kept. `approve` and `reject` now do the same when repeated.
+- `review` never overwrites a file, as it may hold your decisions.
+- `totals` counts the players **with** an approved mapping (`approved`) apart from those **without** one (`withoutApprovedMapping`), for the club and for all stored players.
+
+Every approval and rejection is added to `football_identity_mapping_reviews`, with the reviewer, time, note, previous status and evidence. Decisions made in one batch share a `batch_id`. The application never changes or deletes these rows, so a later decision doesn't hide an earlier one:
+
+```sql
+SELECT reviewed_at, decision, previous_status, provider_entity_id, reviewed_by, review_note, batch_id
+FROM football_identity_mapping_reviews
+WHERE entity_type = 'player' AND canonical_id = '<player id>'
+ORDER BY review_id;
+```
+
 #### What's stored, and how it's used
 
 - Every record has exactly one outcome in the summary: `imported`, `updated`, `skipped` (unchanged or nothing usable), `ambiguous` (kept for review, not used as it stands) or `failed`. `issues` gives the reasons. The exit code is 1 if a player failed or the run stopped early.
@@ -788,7 +825,7 @@ Squads list players as "B. Saka", so compare the `evidence` of a suggestion (shi
 - **Transfers need an approved destination club.** If a player's latest transfer goes to an unmapped club, none of their API-Football transfers are used, because an older one would pass for the latest and hide a recent signing. Transfers in the JSON file are still quoted. Unless one of those is later, they don't show where the player is now, so nobody is left out as already at the club or lent out by it. An earlier transfer to an unmapped club is left out by itself. Whatever is left out is listed in `recentTransfer.withheldTransfers`, and can still put in doubt [who owns the player](#where-a-player-is-now). The reason is `later_transfer_unidentified`, and the status is `conflicting` if the latest file transfer is recent, otherwise `unknown`.
 - **Only a loan and a return from loan have a type.** "Loan" is stored as `loan`. "Back from Loan" is stored as `not_stated` with its original text, and becomes `loan_return` when it's read, so transfers ingested earlier need no change. "Free", "N/A" and a fee are `not_stated`. The original text is kept, but a fee is never read as a figure, let alone a valuation.
 - Transfers without a real date, or dated in the future, are stored but not used as evidence. One without a date is listed in `withheldTransfers`, and puts in doubt who owns the player.
-- If API-Football changes a date of birth, both are kept and the newer one counts. A transfer it no longer lists is marked as withdrawn.
+- If API-Football changes a date of birth, both are kept and the newer one counts. A transfer it no longer lists is marked as withdrawn, but only after every page was read. If the page count changes between pages, the retrieval fails: the player's stored transfers stay as they are, and the next run tries again.
 - **Neither source outranks the other.** If the JSON file and API-Football give different dates of birth, the age is `unknown`. If they give different destinations for the latest date, it's `conflicting` within the recent-transfer window. The report quotes both.
 - Photo and badge URLs are in `football_provider_images`, apart from the evidence, and no API serves them yet. Check the image rights before you show them.
 
@@ -850,6 +887,7 @@ On first start, Postgres runs the scripts in `db/init/` in order:
 - `03-scouting-reports.sql` creates the `scouting_reports` table (column names are quoted camelCase to match the entity)
 - `04-document-chunks.sql` enables the `vector` extension and creates the `document_chunks` table for policy embeddings
 - `13-api-football-evidence.sql` creates the identity mapping, evidence, image and request tables for [API-Football](#api-football-evidence)
+- `14-identity-mapping-reviews.sql` creates the log of identity mapping decisions
 
 The Premier League evidence tables used by the senior evaluation aren't created here. See [Premier League evidence data](#premier-league-evidence-data).
 

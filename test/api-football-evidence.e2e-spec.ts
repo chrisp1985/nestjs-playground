@@ -99,6 +99,8 @@ describe('API-Football evidence (integration)', () => {
   const daysAgo = (days: number) =>
     new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
   const migration = () => readMigration('13-api-football-evidence.sql');
+  const reviewMigration = () =>
+    readMigration('14-identity-mapping-reviews.sql');
 
   let admin: DataSource;
   let dataSource: DataSource;
@@ -236,6 +238,7 @@ describe('API-Football evidence (integration)', () => {
     await assertIsolated(dataSource, schema);
     await dataSource.query(readMigration('10-football-recruitment.sql'));
     await dataSource.query(migration());
+    await dataSource.query(reviewMigration());
 
     await dataSource.query(`
       INSERT INTO football_leagues VALUES ('l_1', 'Test League', 'Testland');
@@ -283,6 +286,7 @@ describe('API-Football evidence (integration)', () => {
     await dataSource.query(`
       TRUNCATE ${schema}.football_player_identity_mappings,
         ${schema}.football_club_identity_mappings,
+        ${schema}.football_identity_mapping_reviews,
         ${schema}.football_player_birth_evidence,
         ${schema}.football_player_transfer_evidence,
         ${schema}.football_provider_images,
@@ -471,6 +475,244 @@ describe('API-Football evidence (integration)', () => {
       await expect(approve('player', 'p_unknown', 3)).rejects.toThrow(
         'No player',
       );
+    });
+
+    describe('batch review', () => {
+      const batch = async (
+        mark: string[],
+        options: { dryRun?: boolean; note?: string | null } = {},
+      ) => {
+        const review = await mappings.reviewClub('t_north');
+        const selection = {
+          clubId: 't_north',
+          selections: review.mappings
+            .filter(({ providerId }) => mark.includes(providerId))
+            .map(({ playerId, providerId, reviewToken }) => ({
+              playerId,
+              providerId,
+              reviewToken,
+              note: options.note ?? null,
+            })),
+        };
+        const run = (reviewedBy = 'Batch Reviewer') =>
+          mappings.approveSelections(selection, {
+            reviewedBy,
+            dryRun: options.dryRun ?? false,
+          });
+
+        return { review, run };
+      };
+      const log = () =>
+        dataSource.query(
+          `SELECT canonical_id, provider_entity_id, decision, previous_status,
+            reviewed_by, review_note, batch_id
+          FROM football_identity_mapping_reviews
+          WHERE entity_type = 'player' ORDER BY review_id`,
+        );
+
+      beforeEach(async () => {
+        await approve('club', 't_north', 11);
+        provider['/players/squads?team=11'] = [
+          squad(11, [
+            [1, 'A. Alpha', 9],
+            [2, 'B. Bravo', 4],
+            [3, 'Ben Bravo', 14],
+            [5, 'C. Charlie', 5],
+          ]),
+        ];
+        await suggestPlayers();
+      });
+
+      it('reports the open mappings and true totals of a club', async () => {
+        const { review } = await batch([]);
+
+        expect(review.mappings).toMatchObject([
+          { playerId: 'p_a', providerId: '1', providerShirtNumber: 9 },
+          {
+            providerId: '2',
+            noteRequired: true,
+            competingMappings: [{ providerId: '3' }],
+          },
+          { providerId: '3' },
+          { playerId: 'p_c', providerId: '5' },
+        ]);
+        expect(review.totals).toMatchObject({
+          club: { players: 3, approved: 0, awaitingReview: 3 },
+          allPlayers: { players: 5, withoutApprovedMapping: 5 },
+        });
+      });
+
+      it('approves exactly what was selected, and logs it', async () => {
+        const { run } = await batch(['1', '5']);
+        const { batchId } = await run();
+
+        expect(
+          (await mappings.list('player', ['approved'])).map(
+            ({ providerId, reviewedBy }) => [providerId, reviewedBy],
+          ),
+        ).toEqual([
+          ['1', 'Batch Reviewer'],
+          ['5', 'Batch Reviewer'],
+        ]);
+        expect(await log()).toMatchObject([
+          {
+            canonical_id: 'p_a',
+            previous_status: 'suggested',
+            batch_id: batchId,
+          },
+          { canonical_id: 'p_c', batch_id: batchId },
+        ]);
+      });
+
+      it('writes nothing in a dry run', async () => {
+        const { run } = await batch(['1'], { dryRun: true });
+
+        expect(await run()).toMatchObject({ accepted: true, approved: 0 });
+        expect(await mappings.list('player', ['approved'])).toEqual([]);
+        expect(await log()).toEqual([]);
+      });
+
+      it('approves none when one is refused', async () => {
+        // 2 is ambiguous, and has no note.
+        const { run } = await batch(['1', '2']);
+
+        expect(await run()).toMatchObject({ accepted: false, approved: 0 });
+        expect(await mappings.list('player', ['approved'])).toEqual([]);
+      });
+
+      it('can be repeated, and keeps the first reviewer', async () => {
+        const { run } = await batch(['1']);
+        await run();
+
+        expect(await run('Somebody Else')).toMatchObject({
+          accepted: true,
+          approved: 0,
+          batchId: null,
+        });
+        expect(await log()).toHaveLength(1);
+        expect(await mappings.list('player', ['approved'])).toMatchObject([
+          { reviewedBy: 'Batch Reviewer' },
+        ]);
+      });
+
+      it('approves once when run twice at the same time', async () => {
+        const { run } = await batch(['1']);
+        const results = await Promise.all([run('One'), run('Two')]);
+
+        expect(results.map(({ approved }) => approved).toSorted()).toEqual([
+          0, 1,
+        ]);
+        expect(await log()).toHaveLength(1);
+      });
+
+      it('refuses a selection once its club mapping is revoked', async () => {
+        const { run } = await batch(['1']);
+        await mappings.reject({
+          entity: 'club',
+          canonicalId: 't_north',
+          providerId: '11',
+          reviewedBy: 'Test Reviewer',
+          note: 'Wrong club.',
+        });
+
+        expect(await run()).toMatchObject({ accepted: false });
+        expect((await batch([])).review.mappings[0]).toMatchObject({
+          providerId: '1',
+          clubMappingApproved: false,
+          noteRequired: true,
+          updatedAt: expect.any(Date),
+        });
+      });
+
+      it('approves only one of two competing batches', async () => {
+        const first = await batch(['2'], { note: 'Checked.' });
+        const second = await batch(['3'], { note: 'Checked.' });
+        const results = await Promise.all([first.run(), second.run()]);
+
+        expect(results.map(({ accepted }) => accepted).toSorted()).toEqual([
+          false,
+          true,
+        ]);
+        expect(await mappings.list('player', ['approved'])).toHaveLength(1);
+      });
+
+      it('undoes the whole batch when a later write fails', async () => {
+        const { run } = await batch(['1', '5']);
+        await dataSource.query(
+          `ALTER TABLE football_identity_mapping_reviews
+          ADD CONSTRAINT itest_fail CHECK (canonical_id <> 'p_c')`,
+        );
+
+        try {
+          await expect(run()).rejects.toThrow('itest_fail');
+        } finally {
+          await dataSource.query(
+            `ALTER TABLE football_identity_mapping_reviews
+            DROP CONSTRAINT itest_fail`,
+          );
+        }
+
+        expect(await mappings.list('player', ['approved'])).toEqual([]);
+        expect(await log()).toEqual([]);
+      });
+
+      it('logs a single approval without a batch', async () => {
+        await approve('player', 'p_a', 1);
+        await approve('player', 'p_a', 1);
+
+        expect(await log()).toMatchObject([
+          { previous_status: 'suggested', batch_id: null },
+        ]);
+      });
+
+      it('does not bring back an approval that was revoked', async () => {
+        const { run } = await batch(['1'], { note: 'Checked.' });
+        await run();
+        await mappings.reject({
+          entity: 'player',
+          canonicalId: 'p_a',
+          providerId: '1',
+          reviewedBy: 'Test Reviewer',
+          note: 'Wrong player.',
+        });
+
+        expect(await run()).toMatchObject({ accepted: false });
+        expect(await log()).toMatchObject([
+          { decision: 'approved', reviewed_by: 'Batch Reviewer' },
+          {
+            decision: 'rejected',
+            previous_status: 'approved',
+            review_note: 'Wrong player.',
+          },
+        ]);
+      });
+    });
+
+    it('takes decisions from before the log into it, once', async () => {
+      await approve('player', 'p_a', 1);
+      await dataSource.query('TRUNCATE football_identity_mapping_reviews');
+
+      await dataSource.query(reviewMigration());
+      await dataSource.query(reviewMigration());
+
+      expect(await count('football_identity_mapping_reviews')).toBe(1);
+
+      // As a build without the log would revoke it.
+      await dataSource.query(
+        `UPDATE football_player_identity_mappings
+        SET status = 'rejected', reviewed_by = 'Later', reviewed_at = NOW()`,
+      );
+      await dataSource.query(reviewMigration());
+
+      expect(
+        await dataSource.query(
+          `SELECT decision, reviewed_by, review_note
+          FROM football_identity_mapping_reviews ORDER BY review_id`,
+        ),
+      ).toMatchObject([
+        { decision: 'approved', reviewed_by: 'Test Reviewer' },
+        { decision: 'rejected', reviewed_by: 'Later' },
+      ]);
     });
 
     it('cannot hold an approval without a reviewer, whoever writes it', async () => {

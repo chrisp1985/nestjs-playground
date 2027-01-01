@@ -84,13 +84,18 @@ export function parseIngestionArgs(argv: string[]): IngestionArgs | null {
 export const DEFAULT_DIAGNOSTIC_REQUEST_LIMIT = 6;
 export const MAX_DIAGNOSTIC_REQUEST_LIMIT = 10;
 
+/** For the player profiles of one team and season. */
+export const MAX_PROFILES_REQUEST_LIMIT = 3;
+
 export const DIAGNOSTIC_USAGE = `Usage:
   npm run inspect:api-football -- --club <id> --season <year> [options]
   npm run inspect:api-football -- --club <id> --squad [--dry-run]
+  npm run inspect:api-football -- --club <id> --season <year> --profiles [options]
 
 Reads the transfers and the players API-Football lists for one club with an
 approved identity mapping, and prints a summary. With --squad, reads its current
-squad instead, and compares it with the stored one. Stores no evidence and changes
+squad instead, and compares it with the stored one. With --profiles, reads only
+the players of the season, and compares them with the approved mappings. Stores no evidence and changes
 no mapping. Requests are recorded in the request ledger, as always.
 
 Options:
@@ -98,8 +103,10 @@ Options:
   --season <year>      The year the season starts in, e.g. 2025
   --squad              The current squad only. Sends one request and never
                        retries it; takes none of the options below but --dry-run
+  --profiles           The players of the season only, page by page. Keeps the
+                       pages read if the requests run out
   --max-requests <n>   Most requests to send, retries included (default ${DEFAULT_DIAGNOSTIC_REQUEST_LIMIT},
-                       at most ${MAX_DIAGNOSTIC_REQUEST_LIMIT}). The daily budget applies as well
+                       at most ${MAX_DIAGNOSTIC_REQUEST_LIMIT}; with --profiles, default and most ${MAX_PROFILES_REQUEST_LIMIT}). The daily budget applies as well
   --provider-player <n>  Also show everything listed for this API-Football player
   --dry-run            Check the mapping and the daily budget. Sends no request
   --help               Show this message`;
@@ -114,6 +121,13 @@ export type DiagnosticArgs =
       maxRequests: number;
       dryRun: boolean;
     }
+  | {
+      mode: 'profiles';
+      clubId: string;
+      season: number;
+      maxRequests: number;
+      dryRun: boolean;
+    }
   | { mode: 'squad'; clubId: string; maxRequests: 1; dryRun: boolean };
 
 /** Null for --help. */
@@ -125,6 +139,7 @@ export function parseDiagnosticArgs(argv: string[]): DiagnosticArgs | null {
     season: { type: 'string' },
     'provider-player': { type: 'string' },
     squad: { type: 'boolean' },
+    profiles: { type: 'boolean' },
   });
 
   if (values.help) {
@@ -141,7 +156,7 @@ export function parseDiagnosticArgs(argv: string[]): DiagnosticArgs | null {
 
   if (values.squad) {
     const unused = (
-      ['season', 'provider-player', 'max-requests'] as const
+      ['season', 'provider-player', 'max-requests', 'profiles'] as const
     ).find((option) => values[option] !== undefined);
 
     if (unused) {
@@ -151,16 +166,40 @@ export function parseDiagnosticArgs(argv: string[]): DiagnosticArgs | null {
     return { mode: 'squad', clubId: clubIds[0], maxRequests: 1, dryRun };
   }
 
+  const season = integer(
+    required(values.season, '--season'),
+    '--season',
+    1900,
+    2100,
+    0,
+  );
+
+  if (values.profiles) {
+    if (values['provider-player'] !== undefined) {
+      throw new ApiFootballArgsError(
+        '--provider-player does not go with --profiles',
+      );
+    }
+
+    return {
+      mode: 'profiles',
+      clubId: clubIds[0],
+      season,
+      maxRequests: integer(
+        values['max-requests'],
+        '--max-requests',
+        1,
+        MAX_PROFILES_REQUEST_LIMIT,
+        MAX_PROFILES_REQUEST_LIMIT,
+      ),
+      dryRun,
+    };
+  }
+
   return {
     mode: 'listings',
     clubId: clubIds[0],
-    season: integer(
-      required(values.season, '--season'),
-      '--season',
-      1900,
-      2100,
-      0,
-    ),
+    season,
     providerPlayerId:
       values['provider-player'] === undefined
         ? null
@@ -200,6 +239,12 @@ Commands:
                    --reviewed-by <name> [--note <text>]
   reject           Rule one mapping out, or revoke it (no request)
                    same options as approve
+  review           Write the open player mappings of a club to a new file, to
+                   decide on there (no request, changes no mapping)
+                   --club <id> --out <file>
+  approve-batch    Approve the mappings marked "approve" in such a file: all of
+                   them, or none if one is refused (no request)
+                   --file <file> --reviewed-by <name> [--dry-run]
 
 Options:
   --club, --player     Application ids, e.g. t_2g37DO or p_0AJ3rl
@@ -208,6 +253,7 @@ Options:
                        takes up to 4 more requests for each
   --max-requests <n>   Most requests to send, retries included (default ${DEFAULT_RUN_REQUEST_LIMIT})
   --dry-run            For the suggest commands: count what would be looked up.
+                       For approve-batch: check every selected mapping.
                        Sends no request and writes nothing
   --status             ${MAPPING_STATUSES.join(', ')}; repeatable
   --note               What the decision rests on. Required to approve a pair
@@ -240,6 +286,13 @@ export type MappingArgs =
       providerId: string;
       reviewedBy: string;
       note: string | null;
+    }
+  | { command: 'review'; clubId: string; out: string }
+  | {
+      command: 'approve-batch';
+      file: string;
+      reviewedBy: string;
+      dryRun: boolean;
     };
 
 const REQUEST_OPTIONS = {
@@ -361,6 +414,49 @@ export function parseMappingArgs(argv: string[]): MappingArgs | null {
         note:
           values.note === undefined ? null : required(values.note, '--note'),
       };
+    }
+
+    case 'review': {
+      const { values } = parse(rest, {
+        // Repeatable only so that a second club is refused, not ignored.
+        club: { type: 'string', multiple: true },
+        out: { type: 'string' },
+        help: { type: 'boolean' },
+      });
+
+      if (values.help) {
+        return null;
+      }
+
+      const clubIds = ids(values.club, '--club') ?? [];
+
+      if (clubIds.length !== 1) {
+        throw new ApiFootballArgsError('exactly one --club is required');
+      }
+
+      return {
+        command,
+        clubId: clubIds[0],
+        out: required(values.out, '--out'),
+      };
+    }
+
+    case 'approve-batch': {
+      const { values } = parse(rest, {
+        file: { type: 'string' },
+        'reviewed-by': { type: 'string' },
+        'dry-run': { type: 'boolean' },
+        help: { type: 'boolean' },
+      });
+
+      return values.help
+        ? null
+        : {
+            command,
+            file: required(values.file, '--file'),
+            reviewedBy: required(values['reviewed-by'], '--reviewed-by'),
+            dryRun: values['dry-run'] === true,
+          };
     }
 
     default:

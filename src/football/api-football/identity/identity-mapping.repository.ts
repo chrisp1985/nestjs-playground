@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, type EntityManager } from 'typeorm';
 import { API_FOOTBALL_PROVIDER } from '../api-football.types.js';
 import {
   IdentityMappingError,
+  MAPPING_STATUSES,
   type CanonicalClub,
   type CanonicalPlayer,
   type IdentityMapping,
@@ -11,6 +13,15 @@ import {
   type MappingReview,
   type MappingStatus,
 } from './identity-mapping.types.js';
+import {
+  approvalProblem,
+  assessSelections,
+  countMapped,
+  reviewEntries,
+  type BatchApproval,
+  type ClubMappingReview,
+  type SelectionFile,
+} from './mapping-review.rules.js';
 
 /** Fixed identifiers only: nothing from outside is put into SQL text. */
 const TABLES = {
@@ -117,46 +128,131 @@ export class IdentityMappingRepository {
    * with corroborating evidence needs a note saying what it rests on.
    */
   async approve(review: MappingReview): Promise<IdentityMapping> {
-    const { entity, canonicalId, providerId, note } = review;
-    const { mappings, provider, canonical } = TABLES[entity];
+    const { entity, canonicalId, note } = review;
 
     return this.dataSource.transaction(async (manager) => {
-      await lock(manager, entity);
+      await lockForDecision(manager, entity);
+      await assertReviewLog(manager);
       await this.assertCanonical(manager, entity, canonicalId);
 
-      const [approved]: { canonicalId: string; providerId: string }[] =
+      const stored = await find(manager, entity, {
+        statuses: MAPPING_STATUSES,
+      });
+      const current = findPair(stored, review);
+
+      // Repeating it must not replace who approved it, or when.
+      if (current?.status === 'approved') {
+        return current;
+      }
+
+      const clubs = await find(manager, 'club', { statuses: ['approved'] });
+      const problem = approvalProblem(entity, review, note, stored, clubs);
+
+      if (problem) {
+        throw new IdentityMappingError(problem);
+      }
+
+      return this.review(manager, review, 'approved', {
+        previousStatus: current?.status ?? null,
+        batchId: null,
+      });
+    });
+  }
+
+  /** The open player mappings of a club, for a person to review. */
+  async reviewClub(clubId: string): Promise<ClubMappingReview> {
+    return this.dataSource.transaction('REPEATABLE READ', async (manager) => {
+      await manager.query('SET TRANSACTION READ ONLY');
+      await this.assertCanonical(manager, 'club', clubId);
+
+      const clubMappings = await find(manager, 'club', {
+        statuses: MAPPING_STATUSES,
+        canonicalIds: [clubId],
+      });
+      const [{ name, catalogued }]: { name: string; catalogued: number }[] =
         await manager.query(
-          `SELECT ${canonical} AS "canonicalId", ${provider} AS "providerId"
-          FROM ${mappings}
-          WHERE provider = $1
-            AND status = 'approved'
-            AND (${provider} = $2) <> (${canonical} = $3)`,
-          [API_FOOTBALL_PROVIDER, providerId, canonicalId],
+          `SELECT name, (SELECT COUNT(*)::int FROM football_players) AS catalogued
+          FROM football_clubs WHERE club_id = $1`,
+          [clubId],
         );
+      const stored = await find(manager, 'player', {
+        statuses: MAPPING_STATUSES,
+      });
+      const players = await findPlayers(manager, clubPlayers(clubId));
 
-      if (approved) {
-        throw new IdentityMappingError(
-          `${entity} ${approved.canonicalId} is already approved as ${approved.providerId}; reject that mapping first`,
-        );
+      return {
+        club: { clubId, name, mappings: clubMappings },
+        totals: {
+          club: countMapped(
+            players.map(({ playerId }) => playerId),
+            stored,
+          ),
+          allPlayers: countMapped(null, stored, catalogued),
+        },
+        mappings: reviewEntries(
+          players,
+          stored,
+          await find(manager, 'club', { statuses: ['approved'] }),
+        ),
+      };
+    });
+  }
+
+  /**
+   * Approves the player mappings somebody selected from a review, by the
+   * rules of approve: all of them, or none if one is refused. Those that are
+   * approved already are left as they are, so it can be repeated. A dry run
+   * judges the same, in a transaction that cannot write.
+   */
+  async approveSelections(
+    { clubId, selections }: SelectionFile,
+    { reviewedBy, dryRun }: { reviewedBy: string; dryRun: boolean },
+  ): Promise<BatchApproval> {
+    return this.dataSource.transaction(async (manager) => {
+      if (dryRun) {
+        await manager.query('SET TRANSACTION READ ONLY');
       }
 
-      const [current]: { status: MappingStatus }[] = await manager.query(
-        `SELECT status FROM ${mappings}
-        WHERE provider = $1 AND ${provider} = $2 AND ${canonical} = $3`,
-        [API_FOOTBALL_PROVIDER, providerId, canonicalId],
+      await lockForDecision(manager, 'player');
+      await assertReviewLog(manager);
+      await this.assertCanonical(manager, 'club', clubId);
+
+      const stored = await find(manager, 'player', {
+        statuses: MAPPING_STATUSES,
+      });
+      const results = assessSelections(
+        selections,
+        await findPlayers(manager, clubPlayers(clubId)),
+        stored,
+        await find(manager, 'club', { statuses: ['approved'] }),
       );
+      const refused = results.some(({ outcome }) => outcome === 'refused');
+      const valid = selections.filter(
+        (_, index) => results[index].outcome === 'valid',
+      );
+      const batchId =
+        dryRun || refused || valid.length === 0 ? null : randomUUID();
 
-      if (
-        note === null &&
-        current?.status !== 'suggested' &&
-        current?.status !== 'approved'
-      ) {
-        throw new IdentityMappingError(
-          `${entity} ${canonicalId} as ${providerId} is ${current?.status ?? 'not suggested'}: a note has to say what the approval rests on`,
+      for (const { playerId, providerId, note } of batchId ? valid : []) {
+        const pair = { canonicalId: playerId, providerId };
+
+        await this.review(
+          manager,
+          { entity: 'player', ...pair, reviewedBy, note },
+          'approved',
+          { previousStatus: findPair(stored, pair)?.status ?? null, batchId },
         );
       }
 
-      return this.review(manager, review, 'approved');
+      return {
+        dryRun,
+        clubId,
+        reviewedBy,
+        accepted: !refused,
+        batchId,
+        approved: batchId ? valid.length : 0,
+        results,
+      };
     });
   }
 
@@ -164,9 +260,25 @@ export class IdentityMappingRepository {
   async reject(review: MappingReview): Promise<IdentityMapping> {
     return this.dataSource.transaction(async (manager) => {
       await lock(manager, review.entity);
+      await assertReviewLog(manager);
       await this.assertCanonical(manager, review.entity, review.canonicalId);
 
-      return this.review(manager, review, 'rejected');
+      const current = findPair(
+        await find(manager, review.entity, {
+          statuses: MAPPING_STATUSES,
+          canonicalIds: [review.canonicalId],
+        }),
+        review,
+      );
+
+      if (current?.status === 'rejected') {
+        return current;
+      }
+
+      return this.review(manager, review, 'rejected', {
+        previousStatus: current?.status ?? null,
+        batchId: null,
+      });
     });
   }
 
@@ -174,6 +286,7 @@ export class IdentityMappingRepository {
     manager: EntityManager,
     { entity, canonicalId, providerId, reviewedBy, note }: MappingReview,
     status: 'approved' | 'rejected',
+    log: { previousStatus: MappingStatus | null; batchId: string | null },
   ): Promise<IdentityMapping> {
     const { mappings, provider, canonical } = TABLES[entity];
 
@@ -196,6 +309,26 @@ export class IdentityMappingRepository {
         status,
         reviewedBy,
         note,
+      ],
+    );
+
+    await manager.query(
+      `INSERT INTO football_identity_mapping_reviews (
+        provider, entity_type, provider_entity_id, canonical_id, decision,
+        previous_status, reviewed_by, reviewed_at, review_note,
+        match_evidence, batch_id
+      )
+      SELECT provider, $4, ${provider}, ${canonical}, status,
+        $5, reviewed_by, reviewed_at, review_note, match_evidence, $6
+      FROM ${mappings}
+      WHERE provider = $1 AND ${provider} = $2 AND ${canonical} = $3`,
+      [
+        API_FOOTBALL_PROVIDER,
+        providerId,
+        canonicalId,
+        entity,
+        log.previousStatus,
+        log.batchId,
       ],
     );
 
@@ -264,43 +397,81 @@ export class IdentityMappingRepository {
    * them, with the club and shirt number of their latest ingested lineup.
    * Selected by that club, or by player.
    */
-  async findUnmappedPlayers(filter: {
-    clubIds: readonly string[] | null;
-    playerIds: readonly string[] | null;
-    includeApproved?: boolean;
-  }): Promise<CanonicalPlayer[]> {
-    return this.dataSource.query(
-      `SELECT
-        latest.player_id AS "playerId",
-        p.name,
-        latest.club_id AS "clubId",
-        c.name AS "clubName",
-        latest.shirt_number AS "shirtNumber"
-      FROM (
-        SELECT DISTINCT ON (l.player_id)
-          l.player_id, l.club_id, l.shirt_number
-        FROM football_lineups l
-        JOIN football_matches m ON m.match_id = l.match_id
-        WHERE $3::text[] IS NULL OR l.player_id = ANY($3)
-        ORDER BY l.player_id, m.kickoff_at DESC, m.match_id DESC
-      ) latest
-      JOIN football_players p ON p.player_id = latest.player_id
-      JOIN football_clubs c ON c.club_id = latest.club_id
-      WHERE ($2::text[] IS NULL OR latest.club_id = ANY($2))
-        AND ($4::boolean OR NOT EXISTS (
-          SELECT 1
-          FROM football_player_identity_mappings mapped
-          WHERE mapped.provider = $1
-            AND mapped.player_id = latest.player_id
-            AND mapped.status = 'approved'
-        ))
-      ORDER BY c.name, latest.club_id, p.name, latest.player_id`,
-      [
-        API_FOOTBALL_PROVIDER,
-        filter.clubIds,
-        filter.playerIds,
-        filter.includeApproved ?? false,
-      ],
+  async findUnmappedPlayers(filter: PlayerFilter): Promise<CanonicalPlayer[]> {
+    return findPlayers(this.dataSource.manager, filter);
+  }
+}
+
+interface PlayerFilter {
+  clubIds: readonly string[] | null;
+  playerIds: readonly string[] | null;
+  includeApproved?: boolean;
+}
+
+const clubPlayers = (clubId: string): PlayerFilter => ({
+  clubIds: [clubId],
+  playerIds: null,
+  includeApproved: true,
+});
+
+async function findPlayers(
+  manager: EntityManager,
+  filter: PlayerFilter,
+): Promise<CanonicalPlayer[]> {
+  return manager.query(
+    `SELECT
+      latest.player_id AS "playerId",
+      p.name,
+      latest.club_id AS "clubId",
+      c.name AS "clubName",
+      latest.shirt_number AS "shirtNumber"
+    FROM (
+      SELECT DISTINCT ON (l.player_id)
+        l.player_id, l.club_id, l.shirt_number
+      FROM football_lineups l
+      JOIN football_matches m ON m.match_id = l.match_id
+      WHERE $3::text[] IS NULL OR l.player_id = ANY($3)
+      ORDER BY l.player_id, m.kickoff_at DESC, m.match_id DESC
+    ) latest
+    JOIN football_players p ON p.player_id = latest.player_id
+    JOIN football_clubs c ON c.club_id = latest.club_id
+    WHERE ($2::text[] IS NULL OR latest.club_id = ANY($2))
+      AND ($4::boolean OR NOT EXISTS (
+        SELECT 1
+        FROM football_player_identity_mappings mapped
+        WHERE mapped.provider = $1
+          AND mapped.player_id = latest.player_id
+          AND mapped.status = 'approved'
+      ))
+    ORDER BY c.name, latest.club_id, p.name, latest.player_id`,
+    [
+      API_FOOTBALL_PROVIDER,
+      filter.clubIds,
+      filter.playerIds,
+      filter.includeApproved ?? false,
+    ],
+  );
+}
+
+function findPair(
+  stored: readonly IdentityMapping[],
+  pair: Pick<IdentityMapping, 'canonicalId' | 'providerId'>,
+): IdentityMapping | undefined {
+  return stored.find(
+    ({ canonicalId, providerId }) =>
+      canonicalId === pair.canonicalId && providerId === pair.providerId,
+  );
+}
+
+/** A database from before the log would fail on it with a bare SQL error. */
+async function assertReviewLog(manager: EntityManager): Promise<void> {
+  const [{ present }]: { present: boolean }[] = await manager.query(
+    `SELECT to_regclass('football_identity_mapping_reviews') IS NOT NULL AS present`,
+  );
+
+  if (!present) {
+    throw new IdentityMappingError(
+      'decisions cannot be logged: apply db/init/14-identity-mapping-reviews.sql first',
     );
   }
 }
@@ -313,6 +484,21 @@ async function lock(
   await manager.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
     `${TABLES[entity].mappings}:${API_FOOTBALL_PROVIDER}`,
   ]);
+}
+
+/**
+ * A decision on a player rests on club mappings too, so none may be revoked
+ * meanwhile. Always the club first, so that two decisions cannot deadlock.
+ */
+async function lockForDecision(
+  manager: EntityManager,
+  entity: MappedEntity,
+): Promise<void> {
+  await lock(manager, 'club');
+
+  if (entity === 'player') {
+    await lock(manager, 'player');
+  }
 }
 
 async function find(
@@ -338,7 +524,8 @@ async function find(
       m.match_evidence AS evidence,
       m.reviewed_by AS "reviewedBy",
       m.reviewed_at AS "reviewedAt",
-      m.review_note AS "reviewNote"
+      m.review_note AS "reviewNote",
+      m.updated_at AS "updatedAt"
     FROM ${mappings} m
     JOIN ${catalogue} c ON c.${canonical} = m.${canonical}
     WHERE m.provider = $1
